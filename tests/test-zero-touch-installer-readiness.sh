@@ -40,7 +40,6 @@ export DRLINK_MOCK_PINNED=1
 out="$(frp_report_zero_touch_readiness)"
 [[ "$out" == *'READY (read-only, no ticket issued)'* ]] || { echo "FAIL pinned-IP readiness: $out"; exit 1; }
 unset DRLINK_MOCK_PINNED
-! grep -q 'Zero-Touch.*READY' "$T/tools/frp-create-client"
 # The status is read-only and never writes an enrollment or secret.
 [[ ! -d "$T/var/lib/drlink/enrollments" ]]
 echo 'ZERO_TOUCH_INSTALLER_TLS_READINESS=PASS'

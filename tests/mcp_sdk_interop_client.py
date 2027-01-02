@@ -8,7 +8,8 @@ import json
 import sys
 
 
-async def run(url: str, token: str, endpoint: str, path: str, ca: str = "") -> dict:
+async def run(url: str, token: str, endpoint: str, path: str, ca: str = "",
+              denied_path: str = "") -> dict:
     from mcp.client.session import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
@@ -60,12 +61,21 @@ async def run(url: str, token: str, endpoint: str, path: str, ca: str = "") -> d
                     )
                 hosts = await session.call_tool("list_hosts", {})
                 out["list_hosts"] = _text(hosts)
-                info = await session.call_tool("get_system_info", {"endpoint": endpoint})
+                if endpoint == "server:self":
+                    info = await session.call_tool("get_server", {})
+                    read = await session.call_tool("server_read_file", {"path": path})
+                    denied = await session.call_tool("server_read_file", {"path": denied_path})
+                else:
+                    info = await session.call_tool("get_system_info", {"endpoint": endpoint})
+                    read = await session.call_tool("read_file", {"endpoint": endpoint, "path": path})
+                    denied = await session.call_tool("exec", {"endpoint": endpoint, "command": "id"})
                 out["system"] = _text(info)
-                read = await session.call_tool("read_file", {"endpoint": endpoint, "path": path})
                 out["read"] = _text(read)
-                denied = await session.call_tool("exec", {"endpoint": endpoint, "command": "id"})
                 out["denied"] = _text(denied)
+                out["read_structured"] = getattr(read, "structured_content", None)
+                out["system_structured"] = getattr(info, "structured_content", None)
+                out["read_error"] = bool(getattr(read, "is_error", False))
+                out["denied_error"] = bool(getattr(denied, "is_error", False))
     return out
 
 
@@ -86,8 +96,12 @@ def main() -> int:
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--path", required=True)
     parser.add_argument("--ca", default="")
+    parser.add_argument("--denied-path", default="")
     args = parser.parse_args()
-    result = asyncio.run(run(args.url, args.token, args.endpoint, args.path, args.ca))
+    if args.endpoint == "server:self" and not args.denied_path:
+        parser.error("--denied-path is required for Server-local interop")
+    result = asyncio.run(run(args.url, args.token, args.endpoint, args.path, args.ca,
+                             args.denied_path))
     sys.stdout.write(json.dumps(result) + "\n")
     return 0
 

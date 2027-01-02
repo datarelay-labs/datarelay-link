@@ -162,12 +162,14 @@ class HostInventoryTest(unittest.TestCase):
         block=text[start:end]
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp); (root/'extended').mkdir()
-            for alias, rc, expected, fails in [('custom-windows',0,'PASS',0),
-                                               ('custom-windows',255,'BLOCKED',1),
-                                               ('',255,'BLOCKED',1)]:
+            for alias, rc, http, expected, fails in [('custom-windows',0,'200','PASS',0),
+                                                     ('custom-windows',0,'502','FAIL',1),
+                                                     ('custom-windows',255,'200','BLOCKED',1),
+                                                     ('',255,'200','BLOCKED',1)]:
                 script=r"""
 set -uo pipefail
-OUT="$1"; PQ_WINDOWS="$2"; mock_rc="$3"; SERVER=fixture-server
+OUT="$1"; PQ_WINDOWS="$2"; mock_rc="$3"; mock_http="$4"; SERVER=fixture-server
+sleep() { :; }
 SERVER_IP=203.0.113.10; EGRESS_PORT=8080; audit_snapshot_ok=1
 audit_log_path_b64=mock; fails=0
 pq_note() { printf '%s\n' "$*"; }
@@ -179,12 +181,14 @@ pq_ssh() {
   fi
   printf 'CALLED=%s\n' "$1" >> "$OUT/trace"
   if [[ "$mock_rc" == 0 ]]; then
-    printf 'PROXY_CONFIGURATION_VERIFIED=PASS\n200\n'
+    printf 'denied=403;http=%s;https=200;' "$mock_http"
   else
     echo 'SSH unavailable'
   fi
   return "$mock_rc"
 }
+PROD_QUAL_SSH_OPTS=(-o BatchMode=yes)
+ssh() { shift 2; pq_ssh "$@"; }
 run_case() {
 """+block+r"""
   echo "FAILS=$fails"
@@ -192,7 +196,7 @@ run_case() {
 run_case
 """
                 (root/'trace').write_text('')
-                result=subprocess.run(['bash','-c',script,'_',str(root),alias,str(rc)],
+                result=subprocess.run(['bash','-c',script,'_',str(root),alias,str(rc),http],
                                       capture_output=True,text=True,timeout=10)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertIn('INTERNET_OS_windows='+expected,result.stdout)

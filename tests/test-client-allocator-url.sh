@@ -48,7 +48,7 @@ if (
 ) >"$WORKDIR/case-b.out" 2>"$WORKDIR/case-b.err"; then
   fail "CASE B should fail without FRP_ALLOCATOR_URL"
 fi
-grep -q 'FRP allocator URL is not configured' "$WORKDIR/case-b.err" || fail "CASE B error message"
+grep -q 'Link Server URL is not configured' "$WORKDIR/case-b.err" || fail "CASE B error message"
 if [[ -e "$TREE_B/etc/frp" ]]; then
   fail "CASE B partial install"
 fi

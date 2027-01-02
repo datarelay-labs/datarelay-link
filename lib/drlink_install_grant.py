@@ -58,7 +58,6 @@ HOLDER_KINDS = ("enrollment", "agent")
 ALLOWED_REPOSITORY_PORTS = (80, 443)
 HOLDER_ID_MAX_LEN = 128
 STATUS_ACTIVE = "active"
-REQUIRED_POLICY_MODE = "whitelist"  # retained for legacy grant cleanup
 
 # Relay sockets are process-local by design. The durable grant record contains
 # only the credential digest; restart therefore invalidates any in-flight
@@ -361,8 +360,18 @@ def _locked(func):
     return wrapper
 
 
+KEEP_CLOSED_SECONDS = 7 * 86400
+KEEP_CLOSED_RECORDS = 200
+
+
 def _write_store(store_path, data: dict) -> None:
     path = Path(store_path)
+    # The audit log keeps the history. Here closed grants only cost every later look-up.
+    closed = sorted((int(record.get("closed_at") or 0), ident) for ident, record in data["grants"].items()
+                    if record.get("status") != STATUS_ACTIVE)
+    for number, (moment, ident) in enumerate(reversed(closed)):
+        if number >= KEEP_CLOSED_RECORDS or moment < _now(None) - KEEP_CLOSED_SECONDS:
+            del data["grants"][ident]
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
@@ -376,12 +385,6 @@ def _write_store(store_path, data: dict) -> None:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-
-
-def _policy_mode(plane) -> Optional[str]:
-    row = plane.conn.execute(
-        "SELECT mode FROM access_policies WHERE plane = 'internet'").fetchone()
-    return str(row["mode"]).lower() if row and row["mode"] else None
 
 
 def _drop_policy(plane, record: dict) -> None:
@@ -407,36 +410,6 @@ def _drop_policy(plane, record: dict) -> None:
 def _close_record(record: dict, now: int, reason: str) -> None:
     record["status"] = reason
     record["closed_at"] = int(now)
-
-
-def _build_policy(plane, token: str, source: str, repos, expires_at: int) -> dict:
-    """Create the grant's objects and rules; the rules are enabled last."""
-    src_name = "%s%s-src" % (OBJECT_PREFIX, token)
-    record = {"objects": [], "rules": []}
-    try:
-        plane.set_object_type(src_name, "host")
-        record["objects"].append(src_name)
-        plane.set_object_value(src_name, source)
-        for index, (host, port) in enumerate(repos):
-            dst_name = "%s%s-d%d" % (OBJECT_PREFIX, token, index)
-            rule_name = "%s%s-r%d" % (RULE_PREFIX, token, index)
-            plane.set_object_type(dst_name, "fqdn")
-            record["objects"].append(dst_name)
-            plane.set_object_value(dst_name, host)
-            plane.set_rule("internet", rule_name)
-            record["rules"].append(rule_name)
-            plane.set_rule_description(
-                "internet", rule_name, "%s%d" % (EXPIRY_MARKER, int(expires_at)))
-            plane.set_rule_source("internet", rule_name, src_name)
-            plane.set_rule_destination("internet", rule_name, dst_name)
-            plane.set_rule_service("internet", rule_name, "tcp", port)
-            plane.set_rule_action("internet", rule_name, "allow")
-        for rule_name in record["rules"]:
-            plane.set_rule_enabled("internet", rule_name, True, confirm=True)
-    except Exception as exc:
-        _drop_policy(plane, record)
-        raise GrantError("installation grant could not be applied: %s" % exc) from None
-    return record
 
 
 @_locked
@@ -563,11 +536,3 @@ def revoke_grants_for_holder(holder_kind, holder_id, *, plane, store_path, now=N
         for grant_id in revoked:
             _terminate_relay_sessions(grant_id)
     return revoked
-
-
-def list_grants(*, store_path) -> list:
-    try:
-        store = read_store(store_path)
-    except GrantError:
-        return []
-    return sorted(store["grants"].values(), key=lambda r: int(r.get("opened_at") or 0))

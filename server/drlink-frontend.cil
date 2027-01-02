@@ -1,0 +1,49 @@
+; SELinux policy of the Data Relay Link HTTPS/WSS frontend and web relay.
+; nginx stays in the domain that the distribution gives it, httpd_t. This module
+; adds only what the frontend does beyond an ordinary web server.
+
+; The unit sets NoNewPrivileges. Entering httpd_t is a restriction, not a privilege.
+(allow init_t httpd_t (process2 (nnp_transition nosuid_transition)))
+
+; Local listeners of this product: allocator, MCP bridge and Link Control transport (7000).
+(allow httpd_t unreserved_port_t (tcp_socket (name_connect)))
+(allow httpd_t gatekeeper_port_t (tcp_socket (name_connect)))
+
+; Runtime and temporary files of this frontend and the relay sockets that it uses.
+(filecon "/var/run/drlink/frontend(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(filecon "/var/run/drlink-frontend(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(filecon "/var/run/drlink-relay(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(filecon "/var/lib/drlink/nginx(/.*)?" any (system_u object_r httpd_var_lib_t ((s0) (s0))))
+
+; The web relay. nginx passes every published connection to its sockets. Without a
+; label of its own the relay is one of the many programs in unconfined_service_t, and
+; nginx would need the right to connect to all of them. Its launcher gives it the
+; label, and systemd opens the sockets of drlink-relay.socket with the same one.
+(type drlink_relay_t)
+(roletype system_r drlink_relay_t)
+(type drlink_relay_exec_t)
+(roletype object_r drlink_relay_exec_t)
+(typeattributeset file_type (drlink_relay_exec_t))
+(typeattributeset exec_type (drlink_relay_exec_t))
+(typeattributeset entry_type (drlink_relay_exec_t))
+(typeattributeset non_security_file_type (drlink_relay_exec_t))
+(typeattributeset non_auth_file_type (drlink_relay_exec_t))
+(filecon "/usr/local/lib/drlink/drlink-relay-launch" file (system_u object_r drlink_relay_exec_t ((s0) (s0))))
+(typetransition init_t drlink_relay_exec_t process drlink_relay_t)
+(allow init_t drlink_relay_exec_t (file (getattr open read execute map ioctl lock)))
+(allow init_t drlink_relay_t (process (transition siginh)))
+(allow init_t drlink_relay_t (process2 (nnp_transition nosuid_transition)))
+(allow init_t drlink_relay_t (unix_stream_socket (create bind listen accept connect getattr setattr getopt setopt read write append ioctl lock shutdown)))
+(allow init_t drlink_relay_t (tcp_socket (create bind listen accept connect getattr setattr getopt setopt read write append ioctl lock shutdown)))
+(allow drlink_relay_t drlink_relay_exec_t (file (entrypoint getattr open read execute map ioctl lock)))
+
+; The one right that nginx gets: to connect to the sockets of the relay.
+(allow httpd_t drlink_relay_t (unix_stream_socket (connectto)))
+
+; The relay itself is not confined, as before: it runs as an ordinary user without root, and
+; the unit limits it. It gets a part of what unconfined_service_t may do, and nothing more.
+(typeattributeset domain (drlink_relay_t))
+(typeattributeset unconfined_domain_type (drlink_relay_t))
+(typeattributeset files_unconfined_type (drlink_relay_t))
+(typeattributeset filesystem_unconfined_type (drlink_relay_t))
+(typeattributeset corenet_unconfined_type (drlink_relay_t))

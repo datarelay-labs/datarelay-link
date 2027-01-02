@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """Append-only structured audit log for Data Relay Link.
 
-Audit failures must not corrupt the primary operation. Callers should treat
-write errors as warnings unless they explicitly choose fail-closed.
+Audit failures must not corrupt the primary operation: what was changed, above all
+a withdrawal, stays changed. A record that cannot be written is kept in a folder of
+its own and added to the log with the next one, so it is late, not lost.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
 import re
+import secrets
 import stat
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 AUDIT_SCHEMA = 1
 DEFAULT_AUDIT_PATH = "/var/log/drlink/audit.jsonl"
+DEFAULT_PENDING_DIR = "/var/lib/drlink/audit-pending"  # not on the disk of the logs, where that is one of its own
+LOCK_SECONDS = 5.0
 MAX_RECORD_BYTES = 16_384
 SECRET_KEY_RE = re.compile(
     r"(ticket|secret|token|password|passwd|private.?key|mac_key|enrollment.?code|"
@@ -73,6 +79,89 @@ def audit_lock_path():
     return path.parent / (path.name + ".lock")
 
 
+def pending_dirs():
+    """Where records wait for the log: the state folder first, then the folder of the log itself."""
+    beside = audit_path().parent / "audit-pending"
+    if os.environ.get("FRP_AUDIT_LOG"):
+        return [beside]
+    root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
+    return [Path(root + DEFAULT_PENDING_DIR), beside]
+
+
+def pending_records():
+    """The files of the records that are not in the log yet, oldest first."""
+    found = []
+    for folder in pending_dirs():
+        # Only root may read them, and a folder exists only while records wait.
+        if not folder.is_symlink() and os.access(str(folder), os.R_OK | os.X_OK):
+            found.extend(p for p in folder.iterdir() if p.suffix == ".json" and p.is_file() and not p.is_symlink())
+    return sorted(found, key=lambda p: p.name)
+
+
+def _drop(path):
+    """Remove a half-written file. Returns whether it is gone; a leftover ``.tmp`` is never read as a record."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _keep_pending(record):
+    """Store one record for later. Returns its file."""
+    name = "%020d-%s.json" % (time.time_ns(), secrets.token_hex(4))
+    problem = None
+    for folder in pending_dirs():
+        temp = folder / (name + ".tmp")
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(_line(dict(record, pending_id=name[:-5])))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, folder / name)
+            _sync_folder(folder)
+            return folder / name
+        except OSError as exc:
+            problem = exc
+            _drop(temp)
+    raise problem
+
+
+def _add_pending():
+    """Append what waited. A crash in between can repeat a record; ``pending_id`` shows it."""
+    for path in pending_records()[:1000]:
+        try:
+            text = path.read_text(encoding="utf-8")
+            json.loads(text)
+        except ValueError:
+            path.replace(path.with_suffix(".damaged"))
+            continue
+        _atomic_append(audit_path(), text.rstrip("\n") + "\n")
+        path.unlink()
+
+
+def _sync_folder(folder):
+    fd = os.open(str(folder), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _line(record):
+    text = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    if len(text.encode("utf-8")) > MAX_RECORD_BYTES:
+        text = json.dumps({**{k: str(v)[:200] for k, v in record.items() if k != "details"},
+                           "schema_version": AUDIT_SCHEMA, "details": {"omitted": "larger than %d bytes" % MAX_RECORD_BYTES}},
+                          ensure_ascii=False, separators=(",", ":"))[:MAX_RECORD_BYTES]
+        json.loads(text)
+    return text + "\n"
+
+
 def _redact(value):
     if isinstance(value, dict):
         out = {}
@@ -104,19 +193,32 @@ def _atomic_append(path: Path, line: str):
             os.chmod(path, 0o600)
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND, 0o600)
     try:
-        os.write(fd, line.encode("utf-8"))
+        data, size = line.encode("utf-8"), os.fstat(fd).st_size
+        if os.write(fd, data) != len(data):  # a full disk takes a part; half a line would hide the next one too
+            os.ftruncate(fd, size)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
 def _with_audit_lock(fn):
-    """Serialize emit/rotation with a simple exclusive flock."""
+    """Serialize emit/rotation. Another program that holds the lock delays the answer to a change by LOCK_SECONDS at most."""
     lock_path = audit_lock_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        until = time.monotonic() + LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= until:
+                    raise AuditError("another program holds %s" % lock_path) from exc
+                time.sleep(0.05)
         return fn()
     finally:
         try:
@@ -130,7 +232,7 @@ def _with_audit_lock(fn):
 
 
 def emit(event, actor="local-root", details=None, fail_closed=False, **fields):
-    """Write one JSONL audit record. Returns True on success."""
+    """Write one JSONL audit record. True: it is in the log. False: it is not, and stderr says where it is."""
     record = {
         "schema_version": AUDIT_SCHEMA,
         "timestamp": utc_now_iso(),
@@ -149,60 +251,36 @@ def emit(event, actor="local-root", details=None, fail_closed=False, **fields):
                 max_bytes=int(os.environ.get("FRP_AUDIT_ROTATE_BYTES", str(5 * 1024 * 1024))),
                 keep=int(os.environ.get("FRP_AUDIT_ROTATE_KEEP", "5")),
             )
-            payload = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-            if len(payload.encode("utf-8")) > MAX_RECORD_BYTES:
-                raise AuditError("audit record too large")
-            _atomic_append(audit_path(), payload + "\n")
+            _add_pending()
+            _atomic_append(audit_path(), _line(record))
             return True
 
         return _with_audit_lock(_write)
     except Exception as exc:
         if fail_closed:
             raise AuditError(str(exc)) from exc
-        sys_stderr_warn(f"WARNING: audit log write failed: {exc}")
+        try:
+            where = "The record is kept in %s and is added to the log with the next one." % _keep_pending(record)
+        except Exception as lost:
+            where = "It could not be kept either (%s): %s" % (lost, _to_system_log(record))
+        sys_stderr_warn("WARNING: audit log write failed: %s. What was done stays in effect. %s" % (exc, where))
         return False
+
+
+def _to_system_log(record):
+    try:
+        import syslog
+
+        syslog.syslog(syslog.LOG_AUTH | syslog.LOG_ERR, "drlink audit record: " + _line(record).strip())
+        return "it was sent to the system log"
+    except Exception:
+        return "the record is lost: " + str(record.get("event"))
 
 
 def try_emit(event, **kwargs):
     """Emit an audit event; never raise to the caller."""
     try:
         return emit(event, **kwargs)
-    except Exception:
-        return False
-
-
-def discover_audit_path(caller_file=None):
-    candidates = []
-    if caller_file:
-        here = Path(caller_file).resolve()
-        candidates.append(here.parent.parent / "lib" / "frp_audit.py")
-        candidates.append(here.parent.parent / "lib" / "frp-auto-deploy" / "frp_audit.py")
-    root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
-    if root:
-        candidates.append(Path(root) / "usr/local/lib/drlink/frp_audit.py")
-    candidates.append(Path("/usr/local/lib/drlink/frp_audit.py"))
-    here = Path(__file__).resolve()
-    candidates.append(here)
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
-def emit_from_tool(caller_file, event, **kwargs):
-    """Load this module from the repo or installed path, then emit. Never raises."""
-    try:
-        import importlib.util
-
-        path = discover_audit_path(caller_file)
-        if path is None:
-            return False
-        spec = importlib.util.spec_from_file_location("frp_audit", str(path))
-        if spec is None or spec.loader is None:
-            return False
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod.try_emit(event, **kwargs)
     except Exception:
         return False
 
@@ -244,8 +322,7 @@ def main(argv=None):
     if args.action == "emit":
         if not args.event:
             raise SystemExit("ERROR: --event is required")
-        emit(args.event, actor=args.actor)
-        return 0
+        return 0 if emit(args.event, actor=args.actor) else 1
     path = audit_path()
     if not path.is_file():
         sys.stdout.write("(no audit log)\n")

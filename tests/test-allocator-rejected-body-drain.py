@@ -193,7 +193,8 @@ def unit_test_chunked_rejection():
 
 def unit_test_content_length_rejection():
     handler_type = allocator.make_handler(SimpleNamespace(
-        reload_cfg_if_changed=lambda: None, cfg={}))
+        reload_cfg_if_changed=lambda: None, cfg={},
+        open_request_plane=lambda: allocator._open_control_plane({})))
 
     class SlowReader(io.BytesIO):
         def __init__(self, data, clock):
@@ -322,7 +323,8 @@ def unit_test_remote_service_delete_rejection():
     from email.message import Message
 
     handler_type = allocator.make_handler(SimpleNamespace(
-        reload_cfg_if_changed=lambda: None, cfg={}))
+        reload_cfg_if_changed=lambda: None, cfg={},
+        open_request_plane=lambda: allocator._open_control_plane({})))
     original_sync = allocator.MGMT_SYNC
     try:
         for length, plane, expected in (
@@ -414,7 +416,8 @@ def test_delete_remote_service_unavailable_closes_socket():
 def test_delete_remote_service_control_plane_unavailable_closes_socket():
     """A 503 after a body-bearing DELETE must close before keep-alive reuse."""
     handler_type = allocator.make_handler(SimpleNamespace(
-        reload_cfg_if_changed=lambda: None, cfg={}))
+        reload_cfg_if_changed=lambda: None, cfg={},
+        open_request_plane=lambda: allocator._open_control_plane({})))
     original_sync = allocator.MGMT_SYNC
     allocator.MGMT_SYNC = SimpleNamespace()
     server = worker = None
@@ -455,7 +458,8 @@ def test_delete_remote_service_control_plane_unavailable_closes_socket():
 def test_oversized_remote_service_delete_rejected_before_opening_plane():
     """An over-cap DELETE is rejected before any control-plane acquisition."""
     handler_type = allocator.make_handler(SimpleNamespace(
-        reload_cfg_if_changed=lambda: None, cfg={}))
+        reload_cfg_if_changed=lambda: None, cfg={},
+        open_request_plane=lambda: allocator._open_control_plane({})))
     original_sync = allocator.MGMT_SYNC
     allocator.MGMT_SYNC = SimpleNamespace()
     server = worker = None

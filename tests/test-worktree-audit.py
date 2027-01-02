@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -132,6 +133,23 @@ class WorktreeAuditTest(unittest.TestCase):
         self.assertEqual(result["status"], "NO_TRACKED_PATCH")
         self.assertEqual(e["disposition"], "PRESERVE_WIP")
         self.assertFalse(result["deletion_authorized"])
+
+    def test_triage_does_not_refresh_target_worktree_index(self):
+        report = self.report()
+        e = self.item(report, self.clean)
+        tracked = self.clean / "tracked.txt"
+        stat = tracked.stat()
+        future_ns = max(time.time_ns(), stat.st_mtime_ns) + 5_000_000_000
+        os.utime(tracked, ns=(future_ns, future_ns))
+        index = self.clean / ".git" / "index"
+        if not index.exists():
+            index = Path(run("git", "rev-parse", "--git-path", "index", cwd=self.clean))
+            if not index.is_absolute():
+                index = self.clean / index
+        before = index.read_bytes()
+        result = audit.triage_tracked_patch(str(self.repo), report["base_head"], e)
+        self.assertEqual(result["status"], "NO_TRACKED_PATCH")
+        self.assertEqual(index.read_bytes(), before)
 
     def test_stale_snapshot_fails_closed(self):
         report = self.report()

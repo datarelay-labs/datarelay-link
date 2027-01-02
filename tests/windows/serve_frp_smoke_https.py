@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback HTTPS server for Windows FRP binary smoke (no OpenSSL CLI)."""
+"""Loopback HTTPS server for Windows Relay Engine (FRP) binary smoke (no OpenSSL CLI)."""
 from __future__ import annotations
 
 import argparse

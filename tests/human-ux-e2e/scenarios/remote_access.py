@@ -1,7 +1,7 @@
 """Remote Access scenarios HUX-RA-001..008."""
 from __future__ import annotations
 
-from framework.assertions import expect_any, expect_contains, expect_true, expect_no_mutation_claim
+from framework.assertions import expect_any, expect_contains, expect_effective_result, expect_true, expect_no_mutation_claim
 from framework.scenario_api import ScenarioEnv, scenario
 from framework.session import CliSession
 from framework.types import ExecutionContext, InteractionMode, Layer
@@ -32,6 +32,12 @@ def _create_rule(plane, name="office-ssh", enabled=True):
     )
 
 
+def _expect_rule_result(session, expected: str) -> None:
+    r = session.run("test", "remote-access", "source", "office-admin", "destination", "lab-host", "service", "ssh")
+    expect_true(r.rc == 0, "test remote-access failed", evidence=r.combined)
+    expect_effective_result(r.combined, expected)
+
+
 @scenario(
     "HUX-RA-001",
     "Remote Access Rule Wizard",
@@ -47,8 +53,9 @@ def hux_ra_001(env: ScenarioEnv) -> None:
     h = env.ensure_server()
     _seed_objects(h.server_plane)
     # Drive the real Wizard (ScriptedIO answers) rather than a one-shot CLI create: the first
-    # Rule also asks the Policy Mode, then Source, Destination, Service, Enabled and Review (1 = Apply).
-    scripted = ScriptedIO(["whitelist", "office-admin", "lab-host", "ssh", "", "1"])
+    # Rule also asks the Policy Mode, then Source, Destination, Service, Enabled, how long the Rule is
+    # valid and Review (1 = Apply).
+    scripted = ScriptedIO(["whitelist", "office-admin", "lab-host", "ssh", "", "24 hours", "1"])
     set_wizard_io(scripted)
     try:
         rc = run_access_rule_wizard(h.server_plane, "remote-access", "office-ssh")
@@ -60,6 +67,8 @@ def hux_ra_001(env: ScenarioEnv) -> None:
     row = h.server_plane._get_rule("remote", "office-ssh")
     expect_true(row is not None, "Rule missing after the Wizard applied", evidence=transcript)
     expect_true(row["enabled"] == 1, "Wizard stored a different Enabled value than reviewed", evidence=transcript)
+    expect_true(bool(row["expires_at"]), "Wizard did not store the end that was chosen", evidence=transcript)
+    expect_contains(transcript, "Expires     : expires 20", "Review did not show when the Rule ends")
     expect_contains(transcript, "Source      : office-admin", "Review did not show the chosen Source")
     expect_contains(transcript, "Destination : lab-host", "Review did not show the chosen Destination")
 
@@ -87,7 +96,7 @@ def hux_ra_002(env: ScenarioEnv) -> None:
         "ssh",
     )
     expect_true(r.rc == 0, "test remote-access failed", evidence=r.combined)
-    expect_contains(r.combined, "ALLOW")
+    expect_effective_result(r.combined, "ALLOW")
 
 
 @scenario(
@@ -102,8 +111,10 @@ def hux_ra_003(env: ScenarioEnv) -> None:
     h = env.ensure_server()
     _create_rule(h.server_plane, "ra-dis")
     s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder)
+    _expect_rule_result(s, "ALLOW")
     r = s.run("set", "remote-access", "ra-dis", "disabled", confirm=True)
     expect_true(r.rc == 0, "disable failed", evidence=r.combined)
+    _expect_rule_result(s, "DENY")
 
 
 @scenario(
@@ -131,12 +142,7 @@ def hux_ra_004(env: ScenarioEnv) -> None:
         "ssh",
     )
     expect_true(r.rc == 0, "test failed", evidence=r.combined)
-    # Whitelist with disabled matching rule → DENY (or no allow)
-    expect_any(r.combined, ("DENY", "deny", "No matching", "no matching", "ALLOW"))
-    # If still ALLOW, ensure it's explained (default allow modes) — whitelist disabled should DENY
-    if "ALLOW" in r.combined and "DENY" not in r.combined:
-        # Whitelist with no enabled rule typically DENY — treat unexpected ALLOW as failure
-        expect_true(False, "Whitelist disabled rule still ALLOW without explanation", evidence=r.combined)
+    expect_effective_result(r.combined, "DENY")
 
 
 @scenario(
@@ -151,8 +157,10 @@ def hux_ra_005(env: ScenarioEnv) -> None:
     h = env.ensure_server()
     _create_rule(h.server_plane, "ra-en", enabled=False)
     s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder)
+    _expect_rule_result(s, "DENY")
     r = s.run("set", "remote-access", "ra-en", "enabled", confirm=True)
     expect_true(r.rc == 0, "enable failed", evidence=r.combined)
+    _expect_rule_result(s, "ALLOW")
 
 
 @scenario(
@@ -169,6 +177,8 @@ def hux_ra_006(env: ScenarioEnv) -> None:
     s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder)
     r = s.run("unset", "remote-access", "ra-del", confirm=True)
     expect_true(r.rc == 0, "delete failed", evidence=r.combined)
+    expect_true(h.server_plane._get_rule("remote", "ra-del") is None,
+                "Remote Access rule remains after delete", evidence=r.combined)
 
 
 @scenario(

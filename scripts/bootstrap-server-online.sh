@@ -83,7 +83,7 @@ drlink_online_install() (
     for row in "${rows[@]}"; do
       IFS='|' read -r rel digest size <<< "$row"
       cat "$work/core/part-$index"
-      base64 --wrap=76 "$work/${rel//\//__}"
+      base64 --wrap=@B64_WIDTH@ "$work/${rel//\//__}"
       index=$((index + 1))
     done
     cat "$work/core/part-$index"

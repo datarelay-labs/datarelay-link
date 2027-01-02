@@ -15,7 +15,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/development-v2.4.0-F59E0B?style=flat-square" alt="Development target v2.4.0">
   <img src="https://img.shields.io/badge/channel-development-64748B?style=flat-square" alt="Release channel development">
-  <img src="https://img.shields.io/badge/FRP-v0.71.0-2563EB?style=flat-square" alt="FRP v0.71.0">
+  <img src="https://img.shields.io/badge/FRP-v0.72.1-2563EB?style=flat-square" alt="FRP v0.72.1">
   <img src="https://img.shields.io/badge/license-Source%20Available-111827?style=flat-square" alt="Source Available">
   <img src="https://img.shields.io/badge/management-CLI--first-7C3AED?style=flat-square" alt="CLI-first">
 </p>
@@ -84,9 +84,9 @@ Policy Rule은 접근을 허용하거나 거부할 뿐, connectivity 자체를 �
 flowchart LR
     O["Operator / Approved Client"] --> P["Data Relay Link Server<br/>Public Endpoint"]
 
-    A["Managed Host A<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
-    B["Managed Host B<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
-    C["Managed Host C<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
+    A["Managed Host A<br/>NAT / Firewall"] -->|Outbound Link Control| P
+    B["Managed Host B<br/>NAT / Firewall"] -->|Outbound Link Control| P
+    C["Managed Host C<br/>NAT / Firewall"] -->|Outbound Link Control| P
 
     P --> S1["Remote Service SSH"]
     P --> S2["Remote Service HTTP / HTTPS"]
@@ -137,7 +137,7 @@ sudo drlink
 | **Server** | Managed Hosts, Network/Service/Permission Object·Group, Access Policy, Internet Access, AI Access / AI Identity, Server ConfigurationBundle |
 | **Agent Host** | 해당 Agent의 local lifecycle과 소유 Remote Service, Agent ConfigurationBundle |
 
-Remote Service mutation은 소유 Agent Host에서만 수행됩니다. Server의 Remote Service 설정 조회는 read-only입니다. destination이 다른 host이면 현재 Agent Host가 Relay Host가 됩니다.
+Remote Service는 소유 Agent Host에서 직접 변경하거나 Server의 `set managed-host <HOST> remote-service ...` 요청으로 변경할 수 있습니다. Server의 직접 조회는 read-only이며, 다른 Host가 destination이면 현재 Agent Host가 Relay Host가 됩니다.
 
 ## 안전한 빠른 시작 / discovery
 
@@ -234,14 +234,14 @@ Fixed TCP through the same authority
 
 기술 능력명: **Controlled Egress**. 일반 CLI/resource 이름: **Internet Access**.
 
-기존 Rust R1–R3 개선은 인터넷 릴레이, MCP 입출력·동시 처리 및 Linux/macOS 프로세스 처리의 제한된 native runtime을 대상으로 합니다. PR [#304](https://github.com/datarelay-labs/datarelay-link/pull/304)는 2026-11-28에 Main에 병합되었습니다. 해당 소스의 성능 측정, 합격·실패 결과, 설치 검증 및 남은 실제 사용자 검증은 [성능 검증 기록](docs/performance/LPERF_20261123.md)과 [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302)에서 관리합니다. 이는 신규 Rust MCP Server의 구현 또는 릴리즈 완료를 의미하지 않습니다. Agent와 Internet Access의 기존 runtime 및 업그레이드 계약은 별개로 유지합니다.
+Rust Native MCP Server는 현재 공개 listener로 소스에 통합되어 있고, Python Control Plane adapter는 인증된 로컬 인터페이스로 남아 있습니다. R1–R3의 구현·성능·설치 및 사용자 검증 상태는 [NRA roadmap](docs/DATA_RELAY_ROADMAP.md)과 [성능 검증 기록](docs/performance/LPERF_20261123.md)에 구분해 기록합니다. 소스 통합은 설치 검증 또는 릴리즈 완료를 뜻하지 않습니다. Agent와 Internet Access의 Python 권한·업그레이드 계약은 유지됩니다.
 Rust Native MCP Server가 유일한 공개 MCP listener이며 Python public listener/launcher와 Python transport rollback은 제거되었습니다. Python Control Plane adapter는 Rust 서버의 인증된 로컬 인터페이스로 유지됩니다. `DRLINK_MCP_RUNTIME`은 이 adapter가 사용하는 내부 네이티브 process/output helper 선택이며 공개 서버 전환 설정이 아닙니다.
 
 ### AI Access / MCP
 
-다음 승인된 개발 목표는 Rust 네이티브 Universal MCP Bridge & Server입니다. 지원 목표는 ChatGPT Web, Claude Web, Claude Code, Codex 네 가지로 한정합니다. 기존 Control Plane, Agent, Relay 계약을 유지하며, 실제 클라이언트 동등성 및 상태 보존 업그레이드 검증 후 Python 공개 MCP 서버와 중복 fallback을 제거합니다. [로드맵](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) 참조. 현재 지원 완료를 의미하지 않습니다.
+Rust 네이티브 Universal MCP Bridge & Server 소스는 승인된 하이브리드 경계에서 통합되었으며 ChatGPT Web, Claude Web, Claude Code, Codex 네 클라이언트를 대상으로 합니다. 실제 클라이언트 동등성과 상태 보존 업그레이드 자격 검증은 남아 있습니다. 기존 Control Plane, Agent, Relay 계약은 유지됩니다. [로드맵](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) 참조.
 
-MCP Bridge는 v2.4.0 **target**에 포함되며, stable release 전에 qualification이 필요합니다. 이미 출시된 stable 기능으로 설명하지 마십시오.
+MCP Bridge는 v2.4.0 제품 범위에 포함되며, stable release 전에 설치와 실제 사용자 자격 검증이 필요합니다. 이미 출시된 stable 기능이라고 설명하지 마십시오.
 
 ```text
 AI Host / tool
@@ -281,11 +281,11 @@ Server+multi-Agent를 아우르는 단일 분산 transaction은 없습니다. Bu
 ```text
 PROJECT_VERSION=2.4.0
 RELEASE_CHANNEL=development
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 ```
 
 현재 project version: **2.4.0**<br>
-현재 pinned FRP version: **v0.71.0**
+현재 pinned Relay Engine (FRP) version: **v0.72.1**
 
 이 저장소 트리는 branch
 [`feature/v2.4.0-final-product-closure`](https://github.com/datarelay-labs/datarelay-link/tree/feature/v2.4.0-final-product-closure)
@@ -363,6 +363,14 @@ automatic firewall / DNS management
 
 통제 조건과 쉬운 요약은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
 
-## 제한망 Agent 설치 개선 계획 (미구현)
+## 제한망 Agent 설치와 고객 Proxy (구현됨; 설치 자격 검증 대기)
 
-기존 Controlled Egress를 재사용하여 Enrollment/Agent 인증 기반의 일시적 설치·업데이트 다운로드만 허용하고, 고객 Proxy 설정은 해당 Agent에만 적용합니다. 기존 OS 패키지 관리자가 의존성을 처리하며 신규 Proxy 엔진, 패키지 Catalog, Mirror, Cache 또는 신규 공개 포트는 추가하지 않습니다. Direct 및 Single-443 공통 적용 예정입니다. [로드맵](docs/DATA_RELAY_ROADMAP.md), [설치 문서](docs/INSTALLATION.md) 참고.
+기존 Controlled Egress를 통해 Enrollment/Agent 인증 기반의 일시적 설치·업데이트 다운로드만 허용하고 고객 Proxy 설정은 해당 Agent에만 적용합니다. 기존 OS 패키지 관리자가 의존성을 처리하며 신규 Proxy 엔진, 패키지 Catalog, Mirror, Cache 또는 공개 포트는 추가하지 않습니다. Direct 및 Single-443에 구현되어 있으며 설치된 제품과 제한망 수용 검증은 별도 자격 확인 단계입니다. [로드맵](docs/DATA_RELAY_ROADMAP.md), [설치 문서](docs/INSTALLATION.md) 참고.
+
+## Native Runtime 아키텍처 개선 로드맵 (확장)
+
+[NRA-0~6 통합 로드맵](docs/DATA_RELAY_ROADMAP.md)은 1차 Rust Egress/MCP/POSIX 런타임 구현과 개발 패키지 `c1414072`를 보존한다. 선택된 Rust 통합 구현은 승인된 하이브리드 경계에서 완료되었다. Python은 CLI·인증·정책·SQLite·Nonce·감사 단일 권위를 유지하고 공식 FRP(Go), 기존 설치·복구와 Windows Job Object를 유지한다. NRA-5A/4B는 CLOSED/RETAIN이다. 패키징·기능/보안/성능 검증과 설치 제품 자격 확인은 남아 있다. 기존 공개 계약, 신뢰/권한, 롤백, 동일 HEAD Full Real E2E 2회 조건은 변경하지 않는다. 현재 설치 기능 또는 성능 검증 완료를 주장하지 않는다.
+
+## 통합 실행 신원 (UEI, 소스 구현 완료; 설치 자격 검증 대기)
+
+2026-12-16 결정에 따라 Server-self와 Managed Host는 기존 AI Access를 재사용하며 호스트별 기존 OS 기본 실행 계정을 한 번 설정하고, 필요한 경우에만 추가 계정을 선택합니다. 일반 AI 작업마다 계정 지정이나 추가 승인을 요구하지 않습니다. 신규 모델 미설정 또는 미지원 시 AI 실행은 차단되며 Remote Access와 Internet Access는 유지합니다. root/SYSTEM 자동 실행은 허용하지 않습니다. Link는 IAM/PAM/PEDM이 아니며 일반 Shell은 선택된 OS 계정의 실제 권한을 사용합니다. 소스 구현은 통합되었으며 지원 플랫폼 설치와 전체 표면 자격 검증은 남아 있습니다. [제품 명세](docs/PRODUCT_MASTER.md), [로드맵](docs/DATA_RELAY_ROADMAP.md) 참조.

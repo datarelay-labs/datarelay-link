@@ -58,7 +58,7 @@ if [ "$1" = verify ]; then
   exit 0
 fi
 if [ "$1" = --version ]; then
-  echo "frpc version 0.71.0"
+  echo "frpc version 0.72.1"
   exit 0
 fi
 exit 0
@@ -157,7 +157,7 @@ PY
   if [[ "$with_version" == "1" ]]; then
     cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.1.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
     chmod 644 "$tree/etc/drlink/version"
   fi
@@ -197,7 +197,7 @@ fi
 [[ "$(count_proxy_lines "$A")" == 1 ]] || fail "frpc.toml must carry exactly one proxyURL after upgrade"
 grep -qx "transport.proxyURL = \"$PROXY_URL\"" "$A/etc/frp/frpc.toml" || fail "frpc.toml proxyURL value"
 assert_mode "$A/etc/frp/frpc.toml" "0o600"
-grep -q 'frpc restarted  : YES' "$WORKDIR/a.out" || fail "repair must be reported as an frpc restart"
+grep -q 'Relay service restarted : YES' "$WORKDIR/a.out" || fail "repair must be reported as an frpc restart"
 grep -qx proxies "$HOOK" || fail "repair must wait for every proxy to register"
 assert_no_proxy_leak "$WORKDIR/a.out"
 assert_no_proxy_leak "$WORKDIR/a.err"
@@ -235,7 +235,7 @@ HOOK="$WORKDIR/c.hook"; : >"$HOOK"; export FRP_CLIENT_HOOK_LOG="$HOOK"
 "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/c.out" 2>"$WORKDIR/c.err" \
   || fail "Direct Agent upgrade"
 [[ "$(file_sha "$C/etc/frp/frpc.toml")" == "$SHA_BEFORE" ]] || fail "Direct frpc.toml must be byte-identical"
-grep -q 'frpc restarted  : NO' "$WORKDIR/c.out" || fail "Direct Agent must not restart frpc"
+grep -q 'Relay service restarted : NO' "$WORKDIR/c.out" || fail "Direct Agent must not restart frpc"
 grep -qx proxies "$HOOK" && fail "Direct Agent must not wait for proxies"
 pass "UPGRADE_DIRECT_AGENT_UNTOUCHED"
 

@@ -9,20 +9,24 @@ $passed = 0
 $tests = @(
     'test-crypto.ps1',
     'test-native-ai-executor.ps1',
+    'test-ai-lanes.ps1',
+    'test-execution-policy.ps1',
+    'test-native-ai-jobs.ps1',
     'test-legacy-upgrade-root.ps1',
     'test-token-decrypt.ps1',
     'test-canonical-sign.ps1',
     'test-config.ps1',
+    'test-customer-proxy.ps1',
     'test-host-id.ps1',
     'test-security.ps1',
     'test-tls-hostname-negative.ps1',
     'test-persistence.ps1',
     'test-state-schema-compatibility.ps1',
     'test-process-control.ps1',
+    'test-services-independent.ps1',
     'test-runtime-restart-preflight.ps1',
     'test-restrictive-runtime-transition.ps1',
     'test-zero-touch-command.ps1',
-    'test-windows-strict-launcher.ps1',
     'test-frpclient-entrypoint.ps1',
     'test-interactive-cli.ps1',
     'test-rdp-service.ps1',
@@ -38,8 +42,11 @@ $tests = @(
     'test-runtime-log.ps1',
     'test-install-start-failure.ps1',
     'test-partial-resume.ps1',
+    'test-resume-server-confirm.ps1',
+    'test-directory-owner.ps1',
     'test-pending-enroll-recovery.ps1',
     'test-update-rollback.ps1',
+    'test-update-rollback-absent-engine.ps1',
     'test-engine-staging.ps1',
     'test-pid-ownership.ps1',
     'test-acl-fail-closed.ps1',
@@ -64,9 +71,6 @@ $tests = @(
     'test-v24-bundle-schema-parity.ps1',
     'test-lifecycle-status-intent.ps1',
     'test-doctor-readiness.ps1',
-    'test-draft-crud.ps1',
-    'test-enroll-list-mapping.ps1',
-    'test-apply-identity-auth.ps1',
     'test-service-cli.ps1',
     'test-canonical-cli.ps1',
     'test-public-operator-guidance.ps1',
@@ -75,17 +79,28 @@ $tests = @(
     'test-publication-version-intent.ps1',
     'test-pending-delete-schema.ps1',
     'test-v24-runtime-verification.ps1',
-    'test-reconcile-release.ps1',
+    'test-v24-pending-web.ps1',
+    'test-v24-mixed-port-receipt.ps1',
     'test-public-hostname.ps1',
-    'test-sync-reconcile.ps1',
     'test-autostart.ps1',
     'test-autostart-cli.ps1',
-    'test-apply-transaction.ps1',
+    'test-resume-healthy-tasks.ps1',
+    'test-agent-supervision.ps1',
+    'test-agent-robustness.ps1',
+    'test-web-connection.ps1',
     'test-client-lock.ps1',
-    'test-dpapi-localmachine.ps1'
+    'test-dpapi-localmachine.ps1',
+    'test-target-health.ps1'
 )
 
 if ($env:OS -eq 'Windows_NT') { $tests += @('test-cli-stdin-transport.ps1', 'test-cli-bundle-stdin.ps1') }
+
+# A test that is listed twice counts twice, and one that is not listed never runs.
+$twice = @($tests | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+if ($twice.Count) { throw ('listed more than once: ' + ($twice -join ', ')) }
+$onlyWindows = @('test-cli-stdin-transport.ps1', 'test-cli-bundle-stdin.ps1')
+$unlisted = @(Get-ChildItem -LiteralPath $root -Filter 'test-*.ps1' | ForEach-Object { $_.Name } | Where-Object { $tests -notcontains $_ -and $onlyWindows -notcontains $_ })
+if ($unlisted.Count) { throw ('not listed: ' + ($unlisted -join ', ')) }
 
 function Get-FrpTestHostExe {
     try {

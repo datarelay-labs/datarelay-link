@@ -5,7 +5,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${FRP_E2E_PROFILE:-baseline-linux}"
-SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-frp-e2e-server}"
+SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-}"
+# shellcheck source=lib/require-release-target.sh
+source "$ROOT/tests/lib/require-release-target.sh"
+source "$ROOT/tests/lib/zero_touch_input.sh"
+source "$ROOT/tests/lib/short-url-tunnel.sh"
+source "$ROOT/tests/lib/short-url-reboot.sh"
+frp_require_release_target || exit 1
+
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5)
 RUN_ID="${FRP_E2E_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_DIR="${FRP_E2E_OUT_DIR:-$ROOT/e2e-reports/short-url-e2e-$RUN_ID}"
@@ -41,6 +48,8 @@ SUMMARY="$OUT_DIR/summary.txt"
 note() { printf '%s\n' "$*" | tee -a "$SUMMARY"; }
 fail() { note "FAIL $*"; exit 1; }
 pass() { note "PASS $*"; }
+# Something that the test itself needs is missing. That says nothing about the product, and it is no PASS either.
+blocked() { note "BLOCKED $*"; note "SHORT_URL_REAL_E2E=BLOCKED"; exit 3; }
 
 case "$PROFILE" in
   baseline-linux|linux|ubuntu)
@@ -61,6 +70,17 @@ case "$PROFILE" in
   *) fail "unknown profile $PROFILE" ;;
 esac
 
+# Use the owner-assigned client for this profile; never fall back to a baked-in
+# lab alias when the inventory is unavailable or the explicit alias conflicts.
+INVENTORY_ROW="$(python3 "$ROOT/tools/e2e_host_inventory.py" profile "$PROFILE")" \
+  || fail "profile is not assigned in the E2E host inventory"
+IFS=$'\t' read -r ASSIGNED_PROFILE ASSIGNED_CLIENT _EXPECTED_HOST _TUNNEL_USER _PLATFORM_KIND <<<"$INVENTORY_ROW"
+if [[ -n "${FRP_E2E_CLIENT_ALIAS:-}" && "$FRP_E2E_CLIENT_ALIAS" != "$ASSIGNED_CLIENT" ]]; then
+  fail "client alias conflicts with assigned profile $ASSIGNED_PROFILE"
+fi
+CLIENT_ALIAS="$ASSIGNED_CLIENT"
+TUNNEL_SSH_USER="${FRP_E2E_TUNNEL_SSH_USER:-$_TUNNEL_USER}"
+
 note "PROFILE=$PROFILE"
 note "HEAD_SHA=$HEAD_SHA"
 note "INSTALLER_SHA=$INSTALLER_SHA"
@@ -69,156 +89,17 @@ note "CLIENT_ALIAS=$CLIENT_ALIAS"
 
 ssh_server() { ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "$@"; }
 ssh_client() { ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "$@"; }
-
-# Verify installer URL is publicly fetchable (stock TLS).
-curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{http_code}\n' "$INSTALLER_URL" \
-  | grep -qx '200' || fail "installer URL not publicly fetchable with stock TLS"
-pass "INSTALLER_PUBLIC_TLS"
-
-# Ensure cloudflared exists on the server.
-ssh_server 'command -v cloudflared >/dev/null || (
-  curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared &&
-  chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
-)' || fail "install cloudflared on server"
-
-# Refresh server project tools from this branch via stdin bootstrap upgrade.
-# Match FRP_RELEASE_CHANNEL to the tree's embedded release-manifest channel
-# (stable/vPROJECT vs dev/main). Hardcoding "dev" against a stable-identity
-# candidate produces a false "release metadata channel mismatch".
-TREE_CHANNEL="$(python3 - "$ROOT/release-manifest.json" <<'PY'
-import json, sys
-from pathlib import Path
-data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-channel = str(data.get("channel") or "").strip().lower()
-if channel not in ("development", "dev", "preview", "stable"):
-    raise SystemExit("unsupported release-manifest channel: %r" % channel)
-if channel == "dev":
-    channel = "development"
-print(channel)
-PY
-)"
-note "Updating server tools from local tree (FRP_RELEASE_CHANNEL=$TREE_CHANNEL)"
-ssh_server "sudo env FRP_RELEASE_CHANNEL='$TREE_CHANNEL' FRP_CLIENT_INSTALLER_URL='$INSTALLER_URL' bash -s -- --upgrade" \
-  <"$ROOT/dist/bootstrap-server.sh" >"$OUT_DIR/server-upgrade.log" 2>&1 \
-  || { cat "$OUT_DIR/server-upgrade.log"; fail "server upgrade"; }
-pass "SERVER_UPGRADE"
-
-# Start a tiny allowlisted HTTP→HTTPS proxy on the server (operator reverse proxy),
-# then expose it with cloudflared (publicly trusted TLS).
-# Avoid `pkill -f <scriptname>` matching this remote shell command line.
-ssh_server 'sudo pkill -x cloudflared >/dev/null 2>&1 || true; sudo pkill -f "[f]rp-short-url-proxy.py" >/dev/null 2>&1 || true; sleep 1' || true
-PROXY_PORT=18080
-ssh_server 'rm -f /tmp/frp-short-url-proxy.py; cat > /tmp/frp-short-url-proxy.py' <<'PY' || fail "write allowlist proxy"
-#!/usr/bin/env python3
-"""Minimal Option-B allowlist proxy for short-URL Real E2E."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import re
-import ssl
-import urllib.error
-import urllib.request
-
-UPSTREAM = 'https://127.0.0.1:6099'
-ALLOW = re.compile(r'^/(i/[^/?#]+|ca\.crt|healthz|bootstrap/redeem|enroll)$')
-CTX = ssl._create_unverified_context()
-
-class H(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        msg = fmt % args
-        msg = re.sub(r'(/i/)[^/?\s#]+', r'\1<redacted>', msg)
-        print(msg, flush=True)
-
-    def _proxy(self, method):
-        path = self.path.split('?', 1)[0]
-        if not ALLOW.match(path):
-            self.send_response(404)
-            self.send_header('Content-Type', 'text/plain')
-            self.end_headers()
-            self.wfile.write(b'not found\n')
-            return
-        length = int(self.headers.get('Content-Length') or 0)
-        body = self.rfile.read(length) if length > 0 else None
-        req = urllib.request.Request(UPSTREAM + self.path, data=body, method=method)
-        for key in ('Content-Type', 'X-Enrollment-ID', 'X-Timestamp', 'X-Signature', 'X-Mgmt-Auth'):
-            if key in self.headers:
-                req.add_header(key, self.headers[key])
-        try:
-            with urllib.request.urlopen(req, context=CTX, timeout=60) as resp:
-                data = resp.read()
-                self.send_response(resp.status)
-                for hk, hv in resp.headers.items():
-                    lk = hk.lower()
-                    if lk in ('transfer-encoding', 'connection', 'content-length'):
-                        continue
-                    self.send_header(hk, hv)
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-        except urllib.error.HTTPError as exc:
-            data = exc.read()
-            self.send_response(exc.code)
-            self.send_header('Content-Type', exc.headers.get('Content-Type', 'text/plain'))
-            self.send_header('Content-Length', str(len(data)))
-            for hk in ('Cache-Control', 'Pragma', 'X-Content-Type-Options', 'Referrer-Policy'):
-                if exc.headers.get(hk):
-                    self.send_header(hk, exc.headers.get(hk))
-            self.end_headers()
-            self.wfile.write(data)
-
-    def do_GET(self):
-        self._proxy('GET')
-
-    def do_POST(self):
-        self._proxy('POST')
-
-ThreadingHTTPServer(('127.0.0.1', int(__import__('os').environ.get('PORT', '18080'))), H).serve_forever()
-PY
-ssh_server "PORT=$PROXY_PORT nohup python3 /tmp/frp-short-url-proxy.py > /tmp/frp-short-url-proxy.log 2>&1 & echo \$!" \
-  >"$OUT_DIR/proxy.pid" || fail "start allowlist proxy"
-ssh_server "rm -f /tmp/frp-short-url-tunnel.log; nohup cloudflared tunnel --url http://127.0.0.1:$PROXY_PORT > /tmp/frp-short-url-tunnel.log 2>&1 < /dev/null & echo \$!" \
-  >"$OUT_DIR/tunnel.pid" || fail "start tunnel"
 BOOTSTRAP_HOST=""
-for _ in $(seq 1 30); do
-  BOOTSTRAP_HOST="$(ssh_server 'grep -oE "[a-zA-Z0-9-]+\\.trycloudflare\\.com" /tmp/frp-short-url-tunnel.log 2>/dev/null | head -1' || true)"
-  if [[ -n "$BOOTSTRAP_HOST" ]]; then
-    break
-  fi
-  sleep 2
-done
-[[ -n "$BOOTSTRAP_HOST" ]] || {
-  ssh_server 'tail -80 /tmp/frp-short-url-tunnel.log; echo ----; tail -40 /tmp/frp-short-url-proxy.log; ss -lntp | grep 18080 || true' >"$OUT_DIR/tunnel-debug.log" || true
-  cat "$OUT_DIR/tunnel-debug.log"
-  fail "cloudflared hostname not ready"
-}
-note "BOOTSTRAP_HOST=$BOOTSTRAP_HOST"
-pass "PUBLIC_PROXY_TUNNEL"
-
-# Wait until the publicly trusted bootstrap edge answers /healthz from the
-# controller (proves the tunnel/proxy path is live with stock TLS).
-ok=0
-for _ in $(seq 1 40); do
-  if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 15 \
-    -o /dev/null "https://${BOOTSTRAP_HOST}/healthz"; then
-    ok=1
-    break
-  fi
-  sleep 2
-done
-[[ "$ok" == "1" ]] || fail "stock OS trust failed for bootstrap host /healthz"
-pass "STOCK_OS_TRUST_HEALTHZ"
-
-# The enroll target must also reach the bootstrap edge. Some lab resolvers
-# return AAAA-only for *.trycloudflare.com while the client has no IPv6 route;
-# dig still sees A records via public resolvers. Seed temporary IPv4 /etc/hosts
-# entries so the exact printed curl|bash command exercises product TLS, not lab
-# dual-stack DNS breakage. Restore hosts on exit.
+CLIENT_HOSTS_BACKUP="/etc/hosts.frp-shorturl-$RUN_ID"
 SHORTURL_HOSTS_SEEDED=0
 SERVER_SETTINGS_SNAPSHOTTED=0
 ORIG_BOOTSTRAP_HOSTNAME=''
 ORIG_INSTALLER_URL=''
+short_url_begin "$RUN_ID" || exit 1
 
 restore_client_hosts() {
   if [[ "${SHORTURL_HOSTS_SEEDED:-0}" == "1" ]]; then
-    ssh_client 'sudo bash -c "if [[ -f /etc/hosts.frp-shorturl.bak ]]; then mv -f /etc/hosts.frp-shorturl.bak /etc/hosts; fi"' >/dev/null 2>&1 || true
+    ssh_client "sudo bash -c 'if [[ -f $CLIENT_HOSTS_BACKUP ]]; then mv -f $CLIENT_HOSTS_BACKUP /etc/hosts; fi'" >/dev/null 2>&1 || return 1
     SHORTURL_HOSTS_SEEDED=0
   fi
 }
@@ -260,18 +141,166 @@ restore_server_settings() {
 cleanup_all() {
   local original_rc=$?
   local cleanup_rc=0
-  set +e
-  restore_client_hosts
-  restore_server_settings || cleanup_rc=1
-  ssh_server 'sudo pkill -x cloudflared 2>/dev/null || true; sudo pkill -f "[f]rp-short-url-proxy.py" 2>/dev/null || true' >/dev/null 2>&1 || true
+  trap '' HUP INT TERM
   trap - EXIT
+  set +e
+  # The public address first: nothing of the rest needs it.
+  if short_url_cleanup; then
+    note "SHORT_URL_CLEANUP=PASS"
+  else
+    note "SHORT_URL_CLEANUP=FAIL (look for $SHORT_URL_DIR on the Server; it ends by itself after ${SHORT_URL_MAX_SECONDS:-3600} s)"
+    cleanup_rc=1
+  fi
+  restore_client_hosts || { note "CLIENT_HOSTS_RESTORE=FAIL"; cleanup_rc=1; }
+  restore_server_settings || cleanup_rc=1
   if [[ "$original_rc" == "0" && "$cleanup_rc" != "0" ]]; then
     exit 1
   fi
   exit "$original_rc"
 }
+# From here on every way out closes what this run opened: the end, a failure, a timeout, an interrupt.
 trap 'cleanup_all' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
+# Verify installer URL is publicly fetchable (stock TLS).
+curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{http_code}\n' "$INSTALLER_URL" \
+  | grep -qx '200' || fail "installer URL not publicly fetchable with stock TLS"
+pass "INSTALLER_PUBLIC_TLS"
+
+# The operator supplies one remote binary and its expected digest. No download
+# or mutable "latest" channel is allowed in the qualification script.
+short_url_require_cloudflared || blocked "test fixture: no operator-provided cloudflared with a matching hash. The product itself needs none."
+CLOUDFLARED_PATH="$FRP_E2E_CLOUDFLARED_PATH"
+
+# Refresh server project tools from this branch via stdin bootstrap upgrade.
+# Match FRP_RELEASE_CHANNEL to the tree's embedded release-manifest channel
+# (stable/vPROJECT vs dev/main). Hardcoding "dev" against a stable-identity
+# candidate produces a false "release metadata channel mismatch".
+TREE_CHANNEL="$(python3 - "$ROOT/release-manifest.json" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+channel = str(data.get("channel") or "").strip().lower()
+if channel not in ("development", "dev", "preview", "stable"):
+    raise SystemExit("unsupported release-manifest channel: %r" % channel)
+if channel == "dev":
+    channel = "development"
+print(channel)
+PY
+)"
+note "Updating server tools from local tree (FRP_RELEASE_CHANNEL=$TREE_CHANNEL)"
+ssh_server "sudo env FRP_RELEASE_CHANNEL='$TREE_CHANNEL' FRP_CLIENT_INSTALLER_URL='$INSTALLER_URL' bash -s -- --upgrade" \
+  <"$ROOT/dist/bootstrap-server.sh" >"$OUT_DIR/server-upgrade.log" 2>&1 \
+  || { cat "$OUT_DIR/server-upgrade.log"; fail "server upgrade"; }
+pass "SERVER_UPGRADE"
+
+# Start a tiny allowlisted HTTP→HTTPS proxy on the server (operator reverse proxy),
+# then expose it with cloudflared (publicly trusted TLS).
+PROXY_PORT="${SHORT_URL_PROXY_PORT:-18080}"
+short_url_start_proxy "$PROXY_PORT" <<'PY' || blocked "test fixture: the proxy did not start on the Server; is port $PROXY_PORT in use?"
+#!/usr/bin/env python3
+"""Minimal Option-B allowlist proxy for short-URL Real E2E."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+import re
+import ssl
+import urllib.error
+import urllib.request
+
+UPSTREAM = "https://127.0.0.1:" + os.environ["UPSTREAM_PORT"]
+ALLOW = re.compile(r'^/([A-Za-z0-9_-]{8}|ca\.crt|healthz|bootstrap/entry/(?:request|redeem)|enroll|artifacts/.*)$')
+CTX = ssl._create_unverified_context()
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        msg = fmt % args
+        msg = re.sub(r' /[A-Za-z0-9_-]{8}(?=[ ?])', ' /<redacted>', msg)
+        print(msg, flush=True)
+
+    def _proxy(self, method):
+        path = self.path.split('?', 1)[0]
+        if not ALLOW.match(path):
+            self.send_response(404)
+            self.send_header('Content-Type', 'text/plain')
+            self.end_headers()
+            self.wfile.write(b'not found\n')
+            return
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length) if length > 0 else None
+        req = urllib.request.Request(UPSTREAM + (path if path == '/healthz' else self.path), data=body, method=method)
+        for key in ('Content-Type', 'X-Enrollment-ID', 'X-Timestamp', 'X-Signature', 'X-Entry-Key-Proof', 'X-Mgmt-Auth'):
+            if key in self.headers:
+                req.add_header(key, self.headers[key])
+        try:
+            with urllib.request.urlopen(req, context=CTX, timeout=60) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                for hk, hv in resp.headers.items():
+                    lk = hk.lower()
+                    if lk in ('transfer-encoding', 'connection', 'content-length'):
+                        continue
+                    self.send_header(hk, hv)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        except OSError as exc:
+            if not isinstance(exc, urllib.error.HTTPError):
+                self.send_error(502)      # the request arrived, and the Server did not answer it
+                return
+            data = exc.read()
+            self.send_response(exc.code)
+            self.send_header('Content-Type', exc.headers.get('Content-Type', 'text/plain'))
+            self.send_header('Content-Length', str(len(data)))
+            for hk in ('Cache-Control', 'Pragma', 'X-Content-Type-Options', 'Referrer-Policy'):
+                if exc.headers.get(hk):
+                    self.send_header(hk, exc.headers.get(hk))
+            self.end_headers()
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._proxy('GET')
+
+    def do_POST(self):
+        self._proxy('POST')
+
+ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()
+PY
+short_url_start_tunnel "$PROXY_PORT" || blocked "test fixture: cloudflared could not be started"
+for _ in $(seq 1 "${SHORT_URL_HOSTNAME_ATTEMPTS:-30}"); do
+  BOOTSTRAP_HOST="$(short_url_hostname)"
+  [[ -z "$BOOTSTRAP_HOST" ]] || break
+  sleep 2
+done
+[[ -n "$BOOTSTRAP_HOST" ]] || {
+  ssh_server "tail -80 '$SHORT_URL_DIR/tunnel.log'" >"$OUT_DIR/tunnel-debug.log" || true
+  blocked "test fixture: Cloudflare gave no temporary address; see $OUT_DIR/tunnel-debug.log"
+}
+note "BOOTSTRAP_HOST=$BOOTSTRAP_HOST"
+
+# A hostname is not an address yet: Cloudflare has to publish it. The product is tested only by a request that
+# went through the public address, with the trust store of the operating system, and arrived at the Server.
+SHORT_URL_PROBE_LOG="$OUT_DIR/edge-probe.err"
+edge_rc=0
+short_url_wait_public_edge "$BOOTSTRAP_HOST" || edge_rc=$?
+case "$edge_rc" in
+  0) pass "PUBLIC_PROXY_TUNNEL"; pass "STOCK_OS_TRUST_HEALTHZ" ;;
+  1) fail "a request arrived by way of the public address, and /healthz answered ${SHORT_URL_PROBE_CODE:-nothing}" ;;
+  *) blocked "external service: no request reached the Server by way of $BOOTSTRAP_HOST ($(tail -1 "$SHORT_URL_PROBE_LOG" 2>/dev/null))" ;;
+esac
+
+# A later failure counts against the product only while the public address still works.
+fail_if_edge_works() {
+  short_url_probe_edge "$BOOTSTRAP_HOST" || [[ $? == 1 ]] || blocked "external service: the public address stopped working. Before that: $*"
+  fail "$*"
+}
+
+# The enroll target must also reach the bootstrap edge. Some lab resolvers
+# return AAAA-only for *.trycloudflare.com while the client has no IPv6 route;
+# dig still sees A records via public resolvers. Seed temporary IPv4 /etc/hosts
+# entries so the exact printed curl|bash command exercises product TLS, not lab
+# dual-stack DNS breakage. Restore hosts on exit.
 client_healthz_ok=0
 if ssh_client "curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 15 -o /dev/null https://${BOOTSTRAP_HOST}/healthz" >/dev/null 2>&1; then
   client_healthz_ok=1
@@ -279,21 +308,21 @@ fi
 if [[ "$client_healthz_ok" != "1" ]]; then
   note "WARN: enroll client cannot reach https://${BOOTSTRAP_HOST}/healthz; seeding IPv4 /etc/hosts from public DNS"
   mapfile -t _shorturl_ips < <(dig +short A "$BOOTSTRAP_HOST" @1.1.1.1 | grep -E '^[0-9.]+$' | head -4)
-  [[ "${#_shorturl_ips[@]}" -gt 0 ]] || fail "no public IPv4 for ${BOOTSTRAP_HOST}; client cannot reach bootstrap edge"
+  [[ "${#_shorturl_ips[@]}" -gt 0 ]] || blocked "external service: no public IPv4 for ${BOOTSTRAP_HOST}; the client cannot reach it"
   _hosts_lines=""
   for _ip in "${_shorturl_ips[@]}"; do
     _hosts_lines+="${_ip} ${BOOTSTRAP_HOST}"$'\n'
   done
+  SHORTURL_HOSTS_SEEDED=1
   ssh_client "sudo bash -s" <<EOF || fail "seed client /etc/hosts for bootstrap IPv4"
 set -euo pipefail
-cp -a /etc/hosts /etc/hosts.frp-shorturl.bak
+cp -a /etc/hosts $CLIENT_HOSTS_BACKUP
 cat >> /etc/hosts <<'HOSTSEOF'
 ${_hosts_lines}
 HOSTSEOF
 EOF
-  SHORTURL_HOSTS_SEEDED=1
   if ! ssh_client "curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 15 -o /dev/null https://${BOOTSTRAP_HOST}/healthz" >/dev/null 2>&1; then
-    fail "enroll client still cannot reach bootstrap edge after IPv4 hosts seed"
+    blocked "test environment: the client cannot reach the public address"
   fi
   pass "CLIENT_BOOTSTRAP_IPV4_HOSTS_SEED"
 fi
@@ -325,27 +354,15 @@ ssh_client 'sudo bash -s --' <"$ROOT/dist/uninstall-client.sh" >"$OUT_DIR/client
 
 # Create short URL enrollment through the canonical guided Zero-Touch path and capture exact printed command.
 CREATE_OUT="$OUT_DIR/create.out"
-payload="$(printf '%s\\n' '1' "$CLIENT_LABEL" 'short-url-e2e' '' '1' '22' | base64 -w0 2>/dev/null || printf '%s\\n' '1' "$CLIENT_LABEL" 'short-url-e2e' '' '1' '22' | base64)"
+payload="$(zero_touch_wizard_payload 1 "$CLIENT_LABEL" short-url-e2e)"
 ssh_server "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
   >"$CREATE_OUT" 2>&1 || { cat "$CREATE_OUT"; fail "create enrollment"; }
 
-CMD="$(python3 - "$CREATE_OUT" <<'PY'
-import re, sys
-from pathlib import Path
-text = Path(sys.argv[1]).read_text()
-m = re.search(
-    r"^\(drlink_bootstrap=\$\(curl -fsSL https://[^ '\n]+/i/(?:bt1\.[0-9a-f]+\.[0-9a-f]+|[A-Za-z0-9_-]{22})\) && printf '[^'\n]+' \"\$drlink_bootstrap\" \| sudo bash\)$",
-    text,
-    re.M,
-)
-if not m:
-    raise SystemExit('missing short URL command in:\n' + text)
-print(m.group(0))
-PY
-)"
+CMD="$(python3 "$ROOT/tests/lib/entry_command.py" "$CREATE_OUT" --authority "$BOOTSTRAP_HOST" --platform linux --command)" \
+  || fail "missing Zero-Touch entry command"
 note "SHORT_URL_COMMAND_HOST=$BOOTSTRAP_HOST"
-# Do not log the opaque ticket. Keep only the command shape.
-note "SHORT_URL_COMMAND=curl -fsSL https://${BOOTSTRAP_HOST}/i/<redacted>|sudo bash"
+# Do not log the locator. Keep only the command shape.
+note "SHORT_URL_COMMAND=curl -fsS https://${BOOTSTRAP_HOST}/<redacted>"
 [[ "$CMD" == *"$BOOTSTRAP_HOST"* ]] || fail "command host mismatch"
 if [[ "$CMD" == *zt1.* ]]; then
   fail "short URL path unexpectedly used zt1"
@@ -361,8 +378,8 @@ pass "SHORT_URL_COMMAND_PRINTED"
 # Run exact printed command on clean client (stock OS trust, no preinstalled CA).
 # Use pipefail so a failed curl cannot look like success.
 ssh_client "sudo bash -o pipefail -lc $(printf '%q' "$CMD")" >"$OUT_DIR/client-enroll.log" 2>&1 \
-  || { cat "$OUT_DIR/client-enroll.log"; fail "short URL client enroll"; }
-if ! grep -qiE 'enrollment complete|Zero-touch setup complete|FRP client ready|Data Relay Link client setup complete|setup complete' \
+  || { cat "$OUT_DIR/client-enroll.log"; fail_if_edge_works "short URL client enroll"; }
+if ! grep -qiE 'enrollment complete|Zero-touch setup complete|Link Agent ready|Data Relay Link client setup complete|setup complete' \
   "$OUT_DIR/client-enroll.log"; then
   # Accept active frpc + client-state as success when installer wording differs.
   if ! ssh_client 'sudo test -f /etc/frp/client-state.json && systemctl is-active drlink-client'; then
@@ -396,72 +413,54 @@ ssh_client 'sudo test -f /etc/frp/client-identity.key && sudo test -f /etc/frp/c
   >"$OUT_DIR/mgmt-identity.log" 2>&1 || fail "management identity missing"
 pass "MANAGEMENT_IDENTITY"
 
-# Reboot/reconnect check (client).
-# Wait for SSH to drop after reboot is issued, then wait for it to return.
-ssh_client 'sudo nohup bash -c "sleep 1; reboot" >/dev/null 2>&1 &' >/dev/null 2>&1 || true
-down=0
-for _ in $(seq 1 60); do
-  if ! ssh_client 'true' >/dev/null 2>&1; then
-    down=1
-    break
-  fi
-  sleep 2
-done
-[[ "$down" == "1" ]] || note "WARN: SSH did not drop after reboot request"
-up=0
-for _ in $(seq 1 90); do
-  if ssh_client 'true' >/dev/null 2>&1; then
-    up=1
-    break
-  fi
-  sleep 5
-done
-[[ "$up" == "1" ]] || fail "client SSH did not return after reboot"
-# Give frpc a moment after sshd is back.
-for _ in $(seq 1 24); do
-  if ssh_client 'systemctl is-active drlink-client' >/dev/null 2>&1; then
-    break
-  fi
-  sleep 5
-done
-ssh_client 'systemctl is-active drlink-client' >"$OUT_DIR/frpc-active.log" 2>&1 \
-  || { cat "$OUT_DIR/frpc-active.log"; fail "frpc inactive after reboot"; }
+# Reboot/reconnect check: the boot ID must change and the Agent unit must
+# become active after that new boot. A unit already active before reboot cannot
+# substitute for either receipt.
+short_url_reboot_and_wait >"$OUT_DIR/reboot-reconnect.log" 2>&1 \
+  || { cat "$OUT_DIR/reboot-reconnect.log"; fail "client reboot did not change boot ID and recover drlink-client"; }
 pass "REBOOT_RECONNECT"
 
-# Cert failure fails closed: untrusted host must not enroll.
-BAD_HOST="untrusted-bootstrap.invalid"
-# Removing an explicit bootstrap host must never silently revert to the
-# historical multi-kilobyte zt1 launcher. A verified public TLS endpoint may
-# still produce a compact /i/ link; otherwise fail before ticket issuance.
+# Removing an explicit bootstrap host must not silently revert to the
+# historical long zt1 launcher. A verified public endpoint may emit an entry
+# command; otherwise ticket issuance must fail with the TLS reason.
 ssh_server "sudo /usr/local/bin/drlink unset server bootstrap-hostname" >/dev/null
 DEFAULT_OUT="$OUT_DIR/default-after-unset.out"
-default_payload="$(printf '%s\n' '1' "${CLIENT_LABEL}-default" 'compact-default-check' '' '1' '22' | base64 -w0 2>/dev/null || printf '%s\n' '1' "${CLIENT_LABEL}-default" 'compact-default-check' '' '1' '22' | base64)"
+default_payload="$(zero_touch_wizard_payload 1 "${CLIENT_LABEL}-default" compact-default-check)"
 if ssh_server "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$default_payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" >"$DEFAULT_OUT" 2>&1; then
-  grep -q 'https://' "$DEFAULT_OUT" || fail "default lacks HTTPS URL"
-  grep -q '/i/' "$DEFAULT_OUT" || fail "default lacks short URL"
-  if grep -q 'zt1\.' "$DEFAULT_OUT"; then
-    fail "default silently printed a long zt1 package"
-  fi
+  python3 "$ROOT/tests/lib/entry_command.py" "$DEFAULT_OUT" --platform linux >/dev/null || fail "default lacks an entry command"
+  grep -q 'zt1\.' "$DEFAULT_OUT" && fail "default silently printed a long zt1 package"
 else
   grep -q 'No enrollment ticket was issued' "$DEFAULT_OUT" \
     || { cat "$DEFAULT_OUT"; fail "default failure did not explain bootstrap TLS"; }
 fi
 pass "DEFAULT_NO_SILENT_LONG_AFTER_UNSET"
 
-# Demonstrate short URL to bogus host fails under stock trust (no -k).
-if curl -fsSL --proto '=https' --tlsv1.2 "https://${BAD_HOST}/i/bt1.deadbeefdeadbeef.$(printf 'a%.0s' {1..64})" 2>"$OUT_DIR/bad-cert.err"; then
-  fail "untrusted host unexpectedly succeeded"
+# Run the actual product-generated enrollment command with only its authority
+# changed to an untrusted hostname that resolves to the Server IP. This reaches
+# the TLS handshake and must fail on certificate validation before the pipe can
+# execute the Agent installer.
+BAD_HOST="untrusted-${RUN_ID}.invalid"
+if [[ "$SHORTURL_HOSTS_SEEDED" != "1" ]]; then
+  SHORTURL_HOSTS_SEEDED=1
+  ssh_client "sudo cp -a /etc/hosts $CLIENT_HOSTS_BACKUP" || fail "backup client hosts for TLS rejection test"
 fi
-grep -qiE 'Could not resolve|SSL|certificate|not known' "$OUT_DIR/bad-cert.err" \
-  || note "WARN bad-cert diagnostic: $(head -2 "$OUT_DIR/bad-cert.err")"
+ssh_client "sudo bash -c 'printf \"%s %s\\n\" \"$FRP_E2E_SERVER_IP\" \"$BAD_HOST\" >> /etc/hosts'" \
+  || fail "map untrusted TLS hostname to the real Server endpoint"
+UNTRUSTED_CMD="${CMD//$BOOTSTRAP_HOST/$BAD_HOST}"
+[[ "$UNTRUSTED_CMD" != "$CMD" ]] || fail "could not substitute TLS mismatch hostname"
+if ssh_client "sudo bash -o pipefail -lc $(printf '%q' "$UNTRUSTED_CMD")" >"$OUT_DIR/bad-cert-installer.log" 2>&1; then
+  fail "Agent installer unexpectedly accepted the untrusted certificate"
+fi
+short_url_assert_tls_rejection "$OUT_DIR/bad-cert-installer.log" \
+  || { cat "$OUT_DIR/bad-cert-installer.log"; fail "Agent installer did not report certificate rejection"; }
+restore_client_hosts || fail "restore client hosts after TLS rejection test"
 pass "CERT_FAILURE_FAILS_CLOSED"
 
 # Cleanup tunnel/proxy, temporary client hosts seed, and every Server setting
 # mutated by this run. Do not print PASS until state restoration succeeds.
 restore_client_hosts
 restore_server_settings || fail "restore server settings"
-ssh_server 'sudo pkill -x cloudflared 2>/dev/null || true; sudo pkill -f "[f]rp-short-url-proxy.py" 2>/dev/null || true' || true
+short_url_cleanup || fail "close the public address of this run"
 
 note "SHORT_URL_REAL_E2E=PASS"
 note "OUT_DIR=$OUT_DIR"
-echo "SHORT_URL_REAL_E2E=PASS"

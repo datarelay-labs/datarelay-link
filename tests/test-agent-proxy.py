@@ -87,6 +87,15 @@ class Store(unittest.TestCase):
         self.assertEqual(transport.load_customer_proxy(self.root), cfg)
         self.assertEqual(AP.parse_proxy_url, transport.parse_proxy_url)
 
+    def test_the_macos_agent_setting_is_found_by_the_management_connection(self):
+        import drlink_install_transport as transport
+        state = Path(self.root) / "Library/Application Support/drlink"
+        state.mkdir(parents=True)
+        (state / "client-state.json").write_text("{}")
+        cfg = AP.parse_proxy_url("http://proxy.example:3128")
+        self.assertEqual(AP.save_proxy(cfg, self.root).parent, state)
+        self.assertEqual(transport.load_customer_proxy(self.root), cfg)
+
     def test_recovery_transport_rejects_invalid_store(self):
         import drlink_install_transport as transport
         (Path(self.root) / "etc/frp/agent-proxy.json").write_text('{"version":1,"url":"socks5://proxy:5"}')
@@ -287,12 +296,12 @@ class UsernameOnlyCredentials(unittest.TestCase):
     def test_connect_tunnel_sends_user_colon_basic_header(self):
         import base64
 
-        got = _FakeProxy.run_once(lambda cfg: AP.connect_tunnel(cfg, "frp.example.test", 443),
+        got = _FakeProxy.run_once(lambda cfg: AP.connect_tunnel(cfg, "link.example.test", 443),
                                   "http://alice@{host}:{port}")
         self.assertEqual(got["status"], 200)
         want = "Proxy-Authorization: Basic " + base64.b64encode(b"alice:").decode()
         self.assertIn(want, got["request"])
-        self.assertTrue(got["request"].startswith("CONNECT frp.example.test:443 HTTP/1.1"))
+        self.assertTrue(got["request"].startswith("CONNECT link.example.test:443 HTTP/1.1"))
 
 
 class HandlerSchemeBranches(unittest.TestCase):

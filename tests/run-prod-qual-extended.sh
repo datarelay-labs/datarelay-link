@@ -329,7 +329,7 @@ EOF
   # Git policy denial and recovery against the same real HTTPS operation.
   local git_disable_rc git_deny_rc git_enable_rc git_recover_rc
   set +e
-  pq_ssh "$SERVER" "sudo drlink set internet-access '$git_rule' disabled" >"$OUT/extended/git-rule-disable.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access '$git_rule' disabled" >"$OUT/extended/git-rule-disable.log" 2>&1
   git_disable_rc=$?
   pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-git-deny.log" 2>&1 <<EOF
 set -euo pipefail
@@ -342,7 +342,7 @@ fi
 echo GIT_POLICY_DENY=PASS
 EOF
   git_deny_rc=$?
-  pq_ssh "$SERVER" "sudo drlink set internet-access '$git_rule' enabled" >"$OUT/extended/git-rule-enable.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access '$git_rule' enabled" >"$OUT/extended/git-rule-enable.log" 2>&1
   git_enable_rc=$?
   pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-git-recover.log" 2>&1 <<EOF
 set -euo pipefail
@@ -384,7 +384,7 @@ test "\$rc" -ne 0
 echo APT_POLICY_DENY=PASS
 EOF
   apt_deny_rc=$?
-  pq_ssh "$SERVER" "sudo drlink set internet-access '$apt_rule' source '$source_obj' destination '$apt_destination_obj' service '$http_obj' enabled" >"$OUT/extended/apt-rule-restore.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access '$apt_rule' source '$source_obj' destination '$apt_destination_obj' service '$http_obj' enabled" >"$OUT/extended/apt-rule-restore.log" 2>&1
   apt_restore_rc=$?
   pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-apt-recover.log" 2>&1 <<EOF
 set -euo pipefail
@@ -489,67 +489,76 @@ PY
     set -uo pipefail
   fi
 
+  # The refused name occurs once in the whole log, so its row tells which source this very Windows host has. Only
+  # allowed rows of that source count: another host of the fleet asks for example.com as well.
+  local windows_mark wrc=255
+  windows_mark="windows-$(date +%s)-$RANDOM.drlink-e2e.invalid"
   set +e
   if [[ -n "$PQ_WINDOWS" ]]; then
-    pq_ssh "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"set http_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set https_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTP_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& echo PROXY_CONFIGURATION_VERIFIED=PASS&& curl.exe -sS -o NUL -w %{http_code} --max-time 25 http://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
-    local wrc=$?
+    local windows_curl="curl.exe -sS -o NUL --max-time 25 -x http://${SERVER_IP}:${EGRESS_PORT}"
+    # Not pq_ssh: that is for hosts that the run changes. This only asks through the proxy and changes nothing there.
+    ssh "${PROD_QUAL_SSH_OPTS[@]}" "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"$windows_curl -w denied=%{http_code}; http://$windows_mark/& $windows_curl -w http=%{http_code}; http://example.com/& $windows_curl -w https=%{http_code}; https://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
+    wrc=$?
   else
-    local wrc=255
     printf "No assigned Windows fixture\n" >"$OUT/extended/egress-windows.log"
   fi
-  set -uo pipefail
-
-  if [[ "$wrc" -eq 0 && "$windows_audit_snapshot_rc" -eq 0 && "$windows_audit_start" =~ ^[0-9]+$ ]]; then
-    set +e
-    pq_ssh "$SERVER" "sudo python3 - '$windows_audit_start' '$audit_log_path_b64'" >"$OUT/extended/egress-windows-audit.jsonl" 2>"$OUT/extended/egress-windows-audit.err" <<'PY'
+  if [[ "$wrc" -ne 255 && "$windows_audit_snapshot_rc" -eq 0 && "$windows_audit_start" =~ ^[0-9]+$ ]]; then
+    sleep 3
+    pq_ssh "$SERVER" "sudo python3 - '$windows_audit_start' '$audit_log_path_b64' '$windows_mark'" >"$OUT/extended/egress-windows-audit.jsonl" 2>"$OUT/extended/egress-windows-audit.err" <<'PY'
 import base64
 import json
 import sys
 from pathlib import Path
 
-start = int(sys.argv[1])
+start, mark = int(sys.argv[1]), sys.argv[3].lower()
 path = Path(base64.urlsafe_b64decode(sys.argv[2].encode("ascii")).decode("utf-8"))
+rows = []
 for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[start:]:
     try:
-        record = json.loads(line)
+        rows.append(json.loads(line))
     except json.JSONDecodeError:
         continue
-    if (
-        str(record.get("hostname") or "").lower() == "example.com"
-        and str(record.get("decision") or "").upper() == "ALLOW"
-        and str(record.get("source_ip") or "").strip()
-    ):
-        print(json.dumps(record, sort_keys=True, separators=(",", ":")))
-        raise SystemExit(0)
-raise SystemExit("missing fresh Windows proxy traversal audit record")
+
+
+def of(name, decision):
+    return [r for r in rows if str(r.get("hostname") or "").lower().rstrip(".") == name
+            and str(r.get("decision") or "").upper() == decision and str(r.get("source_ip") or "").strip()]
+
+
+denied = of(mark, "DENY")
+if len(denied) != 1:
+    raise SystemExit("the refused request of the Windows host has %d rows in the log" % len(denied))
+source = denied[0]["source_ip"]
+allowed = [r for r in of("example.com", "ALLOW") if r["source_ip"] == source]
+for row in denied + allowed:
+    print(json.dumps(row, sort_keys=True, separators=(",", ":")))
+if len(allowed) < 2:
+    raise SystemExit("%d of 2 allowed requests of the Windows host %s are in the log" % (len(allowed), source))
 PY
     windows_audit_rc=$?
-    set -uo pipefail
   fi
+  set -uo pipefail
 
-  if [[ "$wrc" -eq 0 && "$windows_audit_rc" -eq 0 ]] \
-    && grep -q "PROXY_CONFIGURATION_VERIFIED=PASS" "$OUT/extended/egress-windows.log" \
-    && grep -q "200" "$OUT/extended/egress-windows.log"; then
-    pq_note "INTERNET_OS_windows=PASS"
+  if [[ "$wrc" -eq 255 ]]; then
+    # Nothing was asked, so nothing is known about the product.
+    pq_note "INTERNET_OS_windows=BLOCKED the Windows host was not reached"
+    fails=$((fails + 1))
+  elif [[ "$windows_audit_rc" -eq 0 ]] && grep -q 'denied=403;' "$OUT/extended/egress-windows.log" \
+    && grep -Eq '(^|[^s])http=200;' "$OUT/extended/egress-windows.log" && grep -q 'https=200;' "$OUT/extended/egress-windows.log"; then
+    pq_note "INTERNET_OS_windows=PASS http, https and a refusal of this host"
     pq_note "WINDOWS_PROXY_APPLICATION_PATH=PASS audit_start=$windows_audit_start"
-  elif [[ "$wrc" -eq 0 && "$windows_audit_rc" -ne 0 ]]; then
-    pq_note "INTERNET_OS_windows=FAIL proxy traversal audit missing"
-    fails=$((fails + 1))
-  elif grep -Eq "403|000|502|curl" "$OUT/extended/egress-windows.log"; then
-    pq_note "INTERNET_OS_windows=FAIL"
-    fails=$((fails + 1))
   else
-    pq_note "INTERNET_OS_windows=BLOCKED"
+    pq_note "INTERNET_OS_windows=FAIL $(tr -d '\r\n' <"$OUT/extended/egress-windows.log" | tail -c 160) audit_rc=$windows_audit_rc"
     fails=$((fails + 1))
   fi
 
   # v2.4 Internet Access disable preserves rules but shuts the plane fail-closed (DENY ALL).
   set +e
-  pq_ssh "$SERVER" "sudo drlink set internet-access disabled" >"$OUT/extended/internet-disabled.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access disabled" >"$OUT/extended/internet-disabled.log" 2>&1
   local disable_rc=$?
   local disabled_code
   disabled_code="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"
-  pq_ssh "$SERVER" "sudo drlink set internet-access enabled" >"$OUT/extended/internet-enabled.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access enabled" >"$OUT/extended/internet-enabled.log" 2>&1
   local enable_rc=$?
   local reenabled_code
   reenabled_code="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"
@@ -655,54 +664,86 @@ PY
   return "$fail"
 }
 
+# Internet Access admits a limited number of open connections of one source address, and of the whole Server.
+# Agents behind one NAT share one source address, so the hosts of a lab can not show the limit of the Server.
+PQ_PER_SOURCE=32
+PQ_TOTAL=256
+
+# probe_capacity LABEL HOST ADDRESS ARGS... : hold tunnels from HOST and compare with the expected numbers.
+probe_capacity() {
+  local label="$1" host="$2" address="$3" rc=0
+  shift 3
+  pq_ssh "$host" "python3 - $address $EGRESS_PORT $*" <"$ROOT/tests/lib/connection-capacity-probe.py" \
+    >"$OUT/extended/capacity-${label}.log" 2>&1 || rc=$?
+  pq_note "CAPACITY_${label} rc=$rc $(tail -n 1 "$OUT/extended/capacity-${label}.log")"
+  return "$rc"
+}
+
+# local_sources N: N loopback addresses, each one a separate source for a probe that runs on the Server.
+local_sources() {
+  local i list=""
+  for ((i = 2; i < $1 + 2; i++)); do list+="${list:+,}127.0.0.$i"; done
+  printf '%s' "$list"
+}
+
+wait_capacity_held() {
+  local i
+  for ((i = 0; i < 60; i++)); do
+    grep -q '^HELD ' "$OUT/extended/capacity-$1.log" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 phase_connection_scale() {
   pq_note "==== CONNECTION SCALE ===="
   ensure_egress_listener || true
   start_resource_sampler
-  local max_stable=0
-  local n status
-  for n in 1 10 25 50 100 250 500; do
+  # 1. Real Agent hosts together, up to the limit of the one address that they may share.
+  local n multi=PASS max_stable=0
+  for n in 1 10 25 $((PQ_PER_SOURCE - ${#LINUX_CLIENTS[@]})); do
     if run_connect_load "$n" "c$n"; then
-      pq_note "CONNECTION_${n}=PASS"
-      max_stable=$n
-      case "$n" in
-        100) pq_gate CONNECTION_100 PASS ;;
-        250) pq_gate CONNECTION_250 PASS ;;
-        500) pq_gate CONNECTION_500 PASS ;;
-      esac
+      pq_note "MULTI_HOST_${n}=PASS"
     else
-      pq_note "CONNECTION_${n}=FAIL"
-      case "$n" in
-        100) pq_gate CONNECTION_100 FAIL ;;
-        250)
-          # 250 is headroom regression, not primary product capacity (1–50).
-          if [[ "$max_stable" -ge 50 ]]; then
-            pq_gate CONNECTION_250 HEADROOM_LIMIT
-            pq_note "CONNECTION_250=HEADROOM_LIMIT (product range already stable at $max_stable)"
-          else
-            pq_gate CONNECTION_250 FAIL
-          fi
-          ;;
-        500) pq_gate CONNECTION_500 HEADROOM_LIMIT ;;
-      esac
-      # Continue to discover headroom; do not abort suite.
-      if [[ "$n" -ge 100 && "$max_stable" -lt 100 ]]; then
-        :
-      fi
+      pq_note "MULTI_HOST_${n}=FAIL"
+      multi=FAIL
     fi
     pq_sample_server_resources "$OUT/resources/after-c${n}.json" || true
   done
-  echo "MAX_STABLE_CONNECTIONS=$max_stable" | tee -a "$PROD_QUAL_GATES"
-  # exploratory 1000
-  if [[ "$max_stable" -ge 500 ]]; then
-    run_connect_load 1000 "c1000" || pq_note "CONNECTION_1000=HEADROOM_EXPLORATORY_FAIL"
-  fi
-  # Product multi-host load gate: primary range is 1–50; 100 is stress.
-  if [[ "$max_stable" -ge 50 ]]; then
-    pq_gate MULTI_HOST_CONNECTION_LOAD PASS
+  pq_gate MULTI_HOST_CONNECTION_LOAD "$multi"
+  # 2. One address: its limit is exact, and another address still gets through at that moment.
+  local held rc=0
+  probe_capacity per_source "$PQ_BASELINE" "$SERVER_IP" --each $((PQ_PER_SOURCE + 8)) --hold 15 \
+    --expect-open "$PQ_PER_SOURCE" &
+  held=$!
+  wait_capacity_held per_source || rc=1
+  probe_capacity other_source "$SERVER" 127.0.0.1 --sources 127.0.0.2 --each 1 --expect-open 1 || rc=1
+  wait "$held" || rc=1
+  pq_gate_from_rc CONNECTION_PER_SOURCE_LIMIT "$rc"
+  # 3. The whole Server, from enough separate addresses on the Server itself.
+  for n in 100 250; do
+    if probe_capacity "c$n" "$SERVER" 127.0.0.1 --sources "$(local_sources 10)" --each $((n / 10)) --expect-open "$n"; then
+      max_stable=$n
+      pq_gate "CONNECTION_$n" PASS
+    else
+      pq_gate "CONNECTION_$n" FAIL
+    fi
+    pq_sample_server_resources "$OUT/resources/after-c${n}.json" || true
+  done
+  # 4. The limit of the Server is exact: a new address is refused, the open tunnels stay, and it recovers.
+  rc=0
+  probe_capacity total "$SERVER" 127.0.0.1 --sources "$(local_sources $((PQ_TOTAL / PQ_PER_SOURCE)))" \
+    --each "$PQ_PER_SOURCE" --extra-source 127.0.0.100 --expect-extra 503 --expect-open "$PQ_TOTAL" || rc=1
+  if [[ "$rc" -eq 0 ]]; then max_stable=$PQ_TOTAL; fi
+  pq_gate_from_rc CONNECTION_TOTAL_LIMIT "$rc"
+  # 500 attempts at once: as many as the limit open, and every other one gets a plain refusal.
+  if probe_capacity c500 "$SERVER" 127.0.0.1 --sources "$(local_sources 20)" --each 25 --expect-open "$PQ_TOTAL"; then
+    pq_gate CONNECTION_500 HEADROOM_LIMIT
+    pq_note "CONNECTION_500=HEADROOM_LIMIT (the Server admits $PQ_TOTAL open connections)"
   else
-    pq_gate MULTI_HOST_CONNECTION_LOAD FAIL
+    pq_gate CONNECTION_500 FAIL
   fi
+  echo "MAX_STABLE_CONNECTIONS=$max_stable" | tee -a "$PROD_QUAL_GATES"
   stop_resource_sampler
 }
 
@@ -712,19 +753,24 @@ phase_connection_scale() {
 phase_noisy_neighbor() {
   pq_note "==== NOISY NEIGHBOR ===="
   ensure_egress_listener || true
-  # Stress ubuntu client with 200 concurrent CONNECTs in background
-  (
-    run_connect_load 200 "noisy" || true
-  ) &
-  local noisy_pid=$!
-  sleep 2
-  local fails=0
-  # Victim checks
-  if pq_ssh "$PQ_ROCKY" 'echo rocky-ok' >/dev/null 2>&1; then
-    pq_note "NOISY_VICTIM_ROCKY_SSH_MGMT=PASS"
+  # One address holds all that it may have and keeps asking for more.
+  probe_capacity noisy "$PQ_BASELINE" "$SERVER_IP" --each 200 --hold 60 --expect-open "$PQ_PER_SOURCE" &
+  local noisy_pid=$! fails=0 victim
+  wait_capacity_held noisy || fails=$((fails + 1))
+  if probe_capacity noisy_victim "$SERVER" 127.0.0.1 --sources "$(local_sources 4)" --each 5 --expect-open 20; then
+    pq_note "NOISY_VICTIM_INTERNET_ACCESS=PASS"
   else
+    pq_note "NOISY_VICTIM_INTERNET_ACCESS=FAIL"
     fails=$((fails + 1))
   fi
+  # Another Agent of the fleet still answers.
+  local agent=FAIL
+  for victim in "${LINUX_CLIENTS[@]}"; do
+    [[ "$victim" != "$PQ_BASELINE" ]] || continue
+    if pq_ssh "$victim" 'sudo drlink show status' 2>/dev/null | grep -Eq '^Server +: Connected'; then agent=PASS; break; fi
+  done
+  pq_note "NOISY_VICTIM_AGENT_STATUS=$agent"
+  [[ "$agent" == PASS ]] || fails=$((fails + 1))
   # External SSH to AWS client if port known
   local aws_port
   aws_port="$(pq_ssh "$SERVER" 'sudo python3 -' <<'PY'
@@ -864,19 +910,23 @@ PY
 phase_failure_load() {
   pq_note "==== FAILURE LOAD ===="
   ensure_egress_listener || true
-  local blackhole_obj="pq-blackhole"
+  # The product refuses reserved addresses at once, so the destination that never answers is a public name on a port
+  # that its network drops. The rule allows it, and every connection waits for the connect timeout of the Server.
+  local blackhole_obj="pq-tcp81"
   local blackhole_rule="pq-blackhole-https"
-  pq_ssh "$SERVER" "sudo bash -s" <<EOF
+  local setup_rc=0 load_rc=0 before_rc=0 after_rc=0 resource_rc=0
+  pq_ssh "$SERVER" "sudo bash -s" <<EOF || setup_rc=$?
 set -euo pipefail
 drlink unset internet-access "$blackhole_rule" >/dev/null 2>&1 || true
-printf 'y\n' | drlink unset network-object "$blackhole_obj" >/dev/null 2>&1 || true
-drlink set network-object "$blackhole_obj" type ip value 198.51.100.1
-drlink set internet-access "$blackhole_rule" source pq-any-source destination "$blackhole_obj" service pq-https enabled
+printf 'y\n' | drlink unset service-object "$blackhole_obj" >/dev/null 2>&1 || true
+drlink set service-object "$blackhole_obj" type tcp port 81
+drlink set internet-access "$blackhole_rule" source pq-any-source destination pq-example-com service "$blackhole_obj" enabled
 EOF
-  pq_sample_server_resources "$OUT/resources/fail-before.json"
-  # Generate ~250 concurrent failed connections across hosts
-  run_connect_load 250 "failstorm" || true
-  # Point CONNECT at blackhole port via raw sockets already used example:443 — additionally hit port 81
+  pq_sample_server_resources "$OUT/resources/fail-before.json" || before_rc=$?
+  # 250 connections to an address that never answers, from enough separate source addresses. None may open.
+  probe_capacity failstorm "$SERVER" 127.0.0.1 --sources "$(local_sources 10)" --each 25 --at-once 25 --target example.com:81 \
+    --timeout 60 --expect-open 0 --failure-load || load_rc=$?
+  # The same destination from the Agent hosts.
   local host
   for host in "${LINUX_CLIENTS[@]}"; do
     pq_ssh "$host" "python3 -c \"
@@ -884,7 +934,7 @@ import concurrent.futures,socket
 def one(_):
   try:
     s=socket.create_connection(('${SERVER_IP}',${EGRESS_PORT}),8)
-    s.sendall(b'CONNECT 198.51.100.1:443 HTTP/1.1\\r\\nHost: 198.51.100.1:443\\r\\n\\r\\n')
+    s.sendall(b'CONNECT example.com:81 HTTP/1.1\\r\\nHost: example.com:81\\r\\n\\r\\n')
     s.settimeout(8); s.recv(128); s.close()
   except Exception:
     pass
@@ -894,7 +944,12 @@ print('failstorm-host-done')
 \"" >/dev/null 2>&1 || true
   done
   sleep 5
-  pq_sample_server_resources "$OUT/resources/fail-after.json"
+  pq_sample_server_resources "$OUT/resources/fail-after.json" || after_rc=$?
+  if [[ "$before_rc" -eq 0 && "$after_rc" -eq 0 ]]; then
+    pq_check_resource_bounds "$OUT/resources/fail-before.json" "$OUT/resources/fail-after.json" || resource_rc=$?
+  else
+    resource_rc=1
+  fi
   # Recovery: allow example.com:443 again via main profile and succeed
   local recover
   recover="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 25 -x http://${SERVER_IP}:${EGRESS_PORT} https://example.com/ || true")"
@@ -905,13 +960,12 @@ print('failstorm-host-done')
   pq_ssh "$SERVER" "sudo bash -s" >/dev/null 2>&1 <<EOF || true
 set -euo pipefail
 printf 'y\n' | drlink unset internet-access "$blackhole_rule" >/dev/null 2>&1 || true
-printf 'y\n' | drlink unset network-object "$blackhole_obj" >/dev/null 2>&1 || true
+printf 'y\n' | drlink unset service-object "$blackhole_obj" >/dev/null 2>&1 || true
 EOF
+  pq_gate_from_all_rcs FAILURE_LOAD_RESOURCE_BOUND "$setup_rc" "$load_rc" "$resource_rc"
   if [[ "$recover" == "200" && "$status_ok" -eq 1 && "$doctor_ok" -eq 1 ]]; then
-    pq_gate FAILURE_LOAD_RESOURCE_BOUND PASS
     pq_gate POST_FAILURE_RECOVERY PASS
   else
-    pq_gate FAILURE_LOAD_RESOURCE_BOUND FAIL
     pq_gate POST_FAILURE_RECOVERY FAIL
   fi
 }
@@ -1079,9 +1133,13 @@ EOF
   if [[ -n "$ssh_port" && "$ssh_port" != "0" ]]; then
     local i lat
     for i in 1 2 3 4 5; do
-      lat="$( (time -p ssh "${PROD_QUAL_SSH_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o IdentitiesOnly=yes -i "$SSH_KEY" -p "$ssh_port" "aella@$SERVER_IP" 'true') 2>&1 | awk '/^real /{print $2}' )"
-      echo "SSH_LAT_$i=$lat" >>"$tmp/ssh-lat.txt"
+      # A refused or failed login is no latency sample; it is a failed attempt.
+      if lat="$( (time -p ssh "${PROD_QUAL_SSH_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o IdentitiesOnly=yes -i "$SSH_KEY" -p "$ssh_port" "aella@$SERVER_IP" 'true') 2>&1 )"; then
+        echo "SSH_LAT_$i=$(awk '/^real /{print $2}' <<<"$lat")" >>"$tmp/ssh-lat.txt"
+      else
+        echo "SSH_FAIL_$i" >>"$tmp/ssh-lat.txt"
+      fi
     done
   fi
   # Aggregate canonical perf/baseline.json (atomic write; required for PASS).
@@ -1125,6 +1183,7 @@ http_attempt = 0
 http_success = 0
 http_failure = 0
 ssh_lat = []
+ssh_failure = 0
 connect_attempt = 0
 connect_success = 0
 connect_failure = 0
@@ -1138,10 +1197,6 @@ re_connect_line = re.compile(
     r"CONNECT_p50=([0-9.]+).*p95=([0-9.]+).*p99=([0-9.]+)", re.I
 )
 re_connect_sample = re.compile(r"CONNECT_SAMPLE(?:_MS)?[=_]([0-9.]+)|CONNECT_(?:LAT|MS)[_=]([0-9.]+)", re.I)
-re_http = re.compile(
-    r"(?:DRLINK|DIRECT)_HTTP\S*.*?\bcode=(\d+)\b.*?\b(?:ttfb|total)=([0-9.]+)",
-    re.I,
-)
 re_http_total = re.compile(r"\btotal=([0-9.]+)", re.I)
 re_ssh = re.compile(r"SSH_LAT_\d+=([0-9.]+)")
 re_fixed = re.compile(
@@ -1185,8 +1240,9 @@ for name, blob in hosts.items():
                 egress_connect.append(v)
                 connect_attempt += 1
                 connect_success += 1
-        m = re_http.search(s)
-        if m or ("_HTTP_" in s.upper() and "code=" in s):
+        if s.upper().startswith("DIRECT_HTTP"):
+            continue  # not through DRLink: it is the comparison, never a sample of the product
+        if "DRLINK_HTTP" in s.upper():
             http_attempt += 1
             code = None
             total = None
@@ -1201,6 +1257,9 @@ for name, blob in hosts.items():
                 http_lat.append(total * 1000.0 if total < 100 else total)
             else:
                 http_failure += 1
+            continue
+        if s.startswith("SSH_FAIL_"):
+            ssh_failure += 1
             continue
         m = re_ssh.search(s)
         if m or (name.startswith("ssh") and "=" in s):
@@ -1293,7 +1352,10 @@ doc = {
             "p95": _pct(ssh_lat, 95),
             "p99": _pct(ssh_lat, 99),
         },
-        "failure_rate": connect_failure_rate if connect_failure_rate is not None else 0.0,
+        "attempt_count": len(ssh_lat) + ssh_failure,
+        "success_count": len(ssh_lat),
+        "failure_count": ssh_failure,
+        "failure_rate": ssh_failure / (len(ssh_lat) + ssh_failure) if ssh_lat or ssh_failure else None,
     },
     "controlled_egress": {
         "concurrency": None,
@@ -1448,6 +1510,13 @@ def _require_metrics(label, obj, p50_key="p50", p95_key="p95", p99_key="p99"):
         print("%s=PASS sample_count=%s attempt_count=%s success_count=%s failure_count=%s failure_rate=%s p50=%s p95=%s p99=%s" % (
             label, sc, ac, succ, failc, fr, p50, p95, p99))
 
+ra = d.get("remote_access") or {}
+_ra_latency = ra.get("latency") or {}
+_require_metrics("PERF_BASELINE_REMOTE_ACCESS_METRICS", dict(ra, **_ra_latency))
+if ra.get("failure_count"):
+    print("PERF_BASELINE_REMOTE_ACCESS_FAILURES=FAIL count=%s" % ra.get("failure_count"))
+    ok = False
+
 ce = d.get("controlled_egress") or {}
 _require_metrics(
     "PERF_BASELINE_CONNECT_METRICS",
@@ -1601,15 +1670,7 @@ PY
   (cd "$ROOT" && python3 tests/test-allocator.py 2>/dev/null | tee "$OUT/extended/allocator-case.log" | tail -20)
   local arc=$?
   set -uo pipefail
-  if [[ "$arc" -eq 0 ]] || grep -q 'CASE K' "$OUT/extended/allocator-case.log" 2>/dev/null; then
-    pq_gate PORT_ALLOCATOR_CONCURRENCY PASS
-  else
-    if pq_ssh "$SERVER" 'sudo python3 -c "import sqlite3; c=sqlite3.connect(\"/var/lib/drlink/drlink.db\"); ports=[int(r[0]) for r in c.execute(\"SELECT public_port FROM published_services WHERE released=0 AND public_port IS NOT NULL\")]; print(len(ports),len(set(ports))); assert len(ports)==len(set(ports))"'; then
-      pq_gate PORT_ALLOCATOR_CONCURRENCY PASS
-    else
-      pq_gate PORT_ALLOCATOR_CONCURRENCY FAIL
-    fi
-  fi
+  pq_gate_from_rc PORT_ALLOCATOR_CONCURRENCY "$arc"
 }
 
 # ---------------------------------------------------------------------------
@@ -1625,11 +1686,12 @@ phase_enrollment_burst() {
   set +e
   pq_ssh "$SERVER" "sudo bash -s" >"$OUT/extended/enroll-burst-server.log" 2>&1 <<'EOF'
 set -euo pipefail
-drlink show enrollments | awk 'NR>2 && $1 !~ /^\\(/ {print $1}' | sort -u >/tmp/pq-enroll-pre.ids
-drlink set enrollment bulk --count 10 --ttl 1h --label-prefix pq-burst >/tmp/pq-enroll-bulk.txt
-grep -q . /tmp/pq-enroll-bulk.txt
+drlink show enrollments | awk 'NR>2 && $1 !~ /^\(/ {print $1}' | sort -u >/tmp/pq-enroll-pre.ids
+# The guided command asks its questions on a terminal; its output holds the
+# one-time codes, so it is not kept.
+printf '1\n10\npq-burst\n\n1h\ny\n' | script -qec 'drlink set enrollment bulk' /dev/null >/dev/null
 drlink show enrollments | tee /tmp/pq-enroll-after.txt
-awk 'NR>2 && $1 !~ /^\\(/ {print $1}' /tmp/pq-enroll-after.txt | sort -u >/tmp/pq-enroll-post.ids
+awk 'NR>2 && $1 !~ /^\(/ {print $1}' /tmp/pq-enroll-after.txt | sort -u >/tmp/pq-enroll-post.ids
 comm -13 /tmp/pq-enroll-pre.ids /tmp/pq-enroll-post.ids >/tmp/pq-enroll-new.ids
 test "$(wc -l </tmp/pq-enroll-new.ids)" -eq 10
 echo ENROLL_CREATE_10=OK
@@ -1638,7 +1700,7 @@ while IFS= read -r id; do
   printf 'y\n' | drlink unset enrollment "$id" >/dev/null
   printf 'y\n' | drlink unset enrollment "$id" >/dev/null
 done </tmp/pq-enroll-new.ids
-drlink show enrollments | awk 'NR>2 && $1 !~ /^\\(/ {print $1}' | sort -u >/tmp/pq-enroll-final.ids
+drlink show enrollments | awk 'NR>2 && $1 !~ /^\(/ {print $1}' | sort -u >/tmp/pq-enroll-final.ids
 if comm -12 /tmp/pq-enroll-new.ids /tmp/pq-enroll-final.ids | grep -q .; then
   echo 'bulk enrollment cleanup residue' >&2
   exit 1
@@ -1647,13 +1709,7 @@ echo ENROLL_CLEANUP=PASS
 EOF
   local src=$?
   set -uo pipefail
-  if [[ "$erc" -eq 0 && "$src" -eq 0 ]]; then
-    pq_gate ENROLLMENT_BURST PASS
-  elif [[ "$src" -eq 0 ]]; then
-    pq_gate ENROLLMENT_BURST PASS
-  else
-    pq_gate ENROLLMENT_BURST FAIL
-  fi
+  pq_gate_from_all_rcs ENROLLMENT_BURST "$erc" "$src"
 }
 
 # ---------------------------------------------------------------------------
@@ -1666,7 +1722,7 @@ phase_component_restart() {
     pq_note "restart $unit"
     pq_ssh "$SERVER" "sudo systemctl restart $unit" || fails=$((fails + 1))
     sleep 3
-    pq_ssh "$SERVER" "systemctl is-active $unit" | grep -q active || fails=$((fails + 1))
+    pq_ssh "$SERVER" "systemctl is-active --quiet $unit" || fails=$((fails + 1))
   done
   sleep 5
   if pq_ssh "$SERVER" 'sudo drlink system diagnostics >/dev/null' && pq_ssh "$SERVER" 'sudo drlink show status >/dev/null'; then
@@ -1696,23 +1752,18 @@ IPT=iptables
 sleep 10
 \$IPT -D OUTPUT -d ${SERVER_IP} -p tcp --dport 443 -j DROP || true
 sleep 15
-# client agent should reconnect
-systemctl is-active drlink-client 2>/dev/null || systemctl is-active frpc 2>/dev/null || true
+systemctl is-active --quiet drlink-client
 echo FLAP_DONE
 EOF
   local frc=$?
   set -uo pipefail
   sleep 10
-  # identity preserved?
-  if pq_ssh "$SERVER" 'sudo drlink show managed-hosts' | tee "$OUT/extended/after-flap-clients.txt" | grep -q .; then
-    if [[ "$frc" -eq 0 ]]; then
-      pq_gate NETWORK_FLAP_RECOVERY PASS
-    else
-      pq_gate NETWORK_FLAP_RECOVERY FAIL
-    fi
-  else
-    pq_gate NETWORK_FLAP_RECOVERY FAIL
-  fi
+  # Reconnected with the same identity: the Server shows this very host online. A running unit is not enough.
+  local host_rc=0 host_id
+  host_id="$(pq_ssh "$client" 'sudo cat /etc/frp/client-state.json' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("client_id") or d.get("machine_id") or "")')"
+  pq_ssh "$SERVER" "sudo drlink show managed-host '$host_id'" >"$OUT/extended/after-flap-clients.txt" 2>&1 || host_rc=$?
+  pq_managed_host_is_online "$host_id" "$OUT/extended/after-flap-clients.txt" || host_rc=1
+  pq_gate_from_all_rcs NETWORK_FLAP_RECOVERY "$frc" "$host_rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -1770,11 +1821,60 @@ EOF
 # ---------------------------------------------------------------------------
 # Fixed TCP Egress qualification (v2.4 product capability)
 # ---------------------------------------------------------------------------
+# One command of the Fixed TCP phase, with its output and its own exit code in the evidence. A failure is named in the
+# summary as well, so that the first cause can be read without running anything again. Every step may run twice: when ssh
+# itself failed (255), the host was not reached and the step is repeated; what still fails stays a failure of that step.
+pq_fixed_step() {
+  local name="$1" host="$2" command="$3" rc=0 out try
+  out="$(mktemp)"
+  for try in 1 2 3; do
+    rc=0
+    pq_ssh "$host" "$command" >"$out" 2>&1 </dev/null || rc=$?
+    { echo "### $name on $host"; cat "$out"; echo "### $name rc=$rc"; } >>"$evidence"
+    [[ "$rc" -eq 255 ]] || break
+    pq_note "FIXED_TCP_STEP $name rc=255 ssh did not reach $host (try $try)"
+    sleep "${PQ_SSH_RETRY_SECONDS:-15}"
+  done
+  if [[ "$rc" -ne 0 && "$rc" -ne 255 && "${PQ_FAILURE_EXPECTED:-}" != 1 ]]; then
+    pq_note "FIXED_TCP_STEP $name rc=$rc $(grep -E 'ERROR|curl:|refused|denied' "$out" | head -n1 | cut -c1-200)"
+  fi
+  rm -f "$out"
+  return "$rc"
+}
+
+# The Agent has ended its installation: it is connected, no installer runs, and neither lock stays held. The lock of
+# installations and the lock of synchronizations are different files; the owner of a held one is recorded.
+pq_fixed_agent_ready() {
+  pq_fixed_step agent-ready "$1" "sudo bash -s <<'AGENT'
+state='' held=''
+for try in \$(seq 1 20); do
+  held=''
+  for lock in /run/drlink-host-role-install.lock /etc/frp/client-synchronize.lock; do
+    [ -e \"\$lock\" ] || { echo \"LOCK \$lock absent\"; continue; }
+    if flock -n \"\$lock\" true; then echo \"LOCK \$lock free\"; continue; fi
+    held=yes
+    for owner in \$(awk -v i=\":\$(stat -c %i \"\$lock\")\\\$\" '\$6 ~ i {print \$5}' /proc/locks); do
+      echo \"LOCK \$lock HELD by \$(ps -o pid=,stat=,etime=,args= -p \"\$owner\")\"
+    done
+  done
+  state=\"\$(/usr/local/bin/drlink show status </dev/null 2>&1 | sed -n 's/^Server  *: //p' | head -n1)\"
+  echo \"AGENT_SERVER_CONNECTION=\$state\"
+  case \"\$state\" in Connected|'Management connected'*) [ -n \"\$held\" ] || break;; esac
+  sleep 3
+done
+installers=\"\$(pgrep -fa '[i]nstall-client.sh' | cut -c1-120)\"; echo \"INSTALLERS=\$installers\"
+[ -z \"\$installers\" ] || { echo 'ERROR: an installation still runs'; exit 1; }
+[ -z \"\$held\" ] || { echo 'ERROR: a lock of the Agent stays held'; exit 1; }
+case \"\$state\" in Connected|'Management connected'*) exit 0;; esac
+echo \"ERROR: the Agent is not connected: \$state\"; exit 1
+AGENT"
+}
+
 phase_fixed_tcp_remote_service() {
   if [[ -z "$PQ_AWS" ]]; then
     pq_note "BLOCKED: fixed TCP external-source qualification needs an assigned independent external host"
     pq_gate FIXED_TCP_EXTERNAL_SOURCE BLOCKED
-    for gate in FIXED_TCP_REMOTE_SERVICE_REAL FIXED_TCP_POOL_SEPARATION FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT FIXED_TCP_REMOTE_SERVICE_QUALIFICATION; do pq_gate "$gate" BLOCKED; done
+    for gate in FIXED_TCP_PREPARATION FIXED_TCP_REMOTE_SERVICE_REAL FIXED_TCP_POOL_SEPARATION FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT FIXED_TCP_REMOTE_SERVICE_QUALIFICATION; do pq_gate "$gate" BLOCKED; done
     return 1
   fi
   pq_note "==== FIXED_TCP_REMOTE_SERVICE ===="
@@ -1793,32 +1893,58 @@ phase_fixed_tcp_remote_service() {
 
   # Prepare real target services on the Agent and clean any residue from a prior run.
   set +e
+  pq_note "FIXED_TCP_ENROLLMENT_RC=${FRP_E2E_ENROLLMENT_RC:-not given by the caller}"
+  pq_fixed_agent_ready "$PQ_BASELINE"
+  local agent_rc=$?
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_ssh "$PQ_BASELINE" "pkill -f 'http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f 'http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:$fixed_target_port/; curl -fsS http://127.0.0.1:$normal_target_port/" >>"$evidence" 2>&1
+  pq_fixed_step targets "$PQ_BASELINE" "pkill -f '^python3 -m http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f '^python3 -m http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & for try in 1 2 3 4 5 6 7 8 9 10; do sleep 1; curl -fs -o /dev/null http://127.0.0.1:$fixed_target_port/ && curl -fs -o /dev/null http://127.0.0.1:$normal_target_port/ && break; done; curl -fsS http://127.0.0.1:$fixed_target_port/ && curl -fsS http://127.0.0.1:$normal_target_port/"
   local target_rc=$?
-  pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink set service-object '$fixed_obj' type fixed-tcp port $fixed_target_port; sudo /usr/local/bin/drlink set service-object '$normal_obj' type tcp port $normal_target_port" >>"$evidence" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
+  pq_fixed_step object-fixed "$SERVER" "sudo /usr/local/bin/drlink set service-object '$fixed_obj' type fixed-tcp port $fixed_target_port" \
+    && pq_fixed_step object-normal "$SERVER" "sudo /usr/local/bin/drlink set service-object '$normal_obj' type tcp port $normal_target_port"
   local object_rc=$?
-  pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink system synchronize && sudo /usr/local/bin/drlink set remote-service '$fixed_rs' destination this-host service '$fixed_obj' enabled && sudo /usr/local/bin/drlink set remote-service '$normal_rs' destination this-host service '$normal_obj' enabled && sudo /usr/local/bin/drlink show remote-service '$fixed_rs' && sudo /usr/local/bin/drlink show remote-service '$normal_rs'" >>"$evidence" 2>&1
+  pq_fixed_step synchronize "$PQ_BASELINE" "sudo /usr/local/bin/drlink system synchronize" \
+    && pq_fixed_step create-fixed "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' destination this-host service '$fixed_obj' enabled" \
+    && pq_fixed_step create-normal "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' destination this-host service '$normal_obj' enabled" \
+    && pq_fixed_step show-fixed "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs'" \
+    && pq_fixed_step show-normal "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'"
   local create_rc=$?
   set -uo pipefail
 
-  local fixed_port="" normal_port=""
+  local fixed_port="" normal_port="" raw_fixed="" raw_normal=""
   if [[ "$create_rc" -eq 0 ]]; then
-    fixed_port="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
-    normal_port="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
+    raw_fixed="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs'" </dev/null | tr -d '\r' | grep '^Endpoint' | tail -n1)"
+    raw_normal="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'" </dev/null | tr -d '\r' | grep '^Endpoint' | tail -n1)"
+    fixed_port="$(sed -n 's/^Endpoint[[:space:]]*: .*:\([0-9][0-9]*\)$/\1/p' <<<"$raw_fixed")"
+    normal_port="$(sed -n 's/^Endpoint[[:space:]]*: .*:\([0-9][0-9]*\)$/\1/p' <<<"$raw_normal")"
   fi
+  pq_note "FIXED_TCP_PREPARE agent_rc=$agent_rc target_rc=$target_rc object_rc=$object_rc create_rc=$create_rc"
+  pq_note "FIXED_TCP_ENDPOINT_RAW fixed=[$raw_fixed] normal=[$raw_normal]"
   pq_note "FIXED_TCP_ENDPOINT=$fixed_port NORMAL_TCP_ENDPOINT=$normal_port"
 
-  local setup_rc=1 pool_ok=1 byte_ok=1 disable_ok=1 cross_pool_ok=1 cleanup_rc=1
-  if [[ "$target_rc" -eq 0 && "$object_rc" -eq 0 && "$create_rc" -eq 0 && "$fixed_port" =~ ^[0-9]+$ && "$normal_port" =~ ^[0-9]+$ ]]; then
+  local setup_rc=1 external_ok=1 pool_ok=1 byte_ok=1 disable_ok=1 cross_pool_ok=1 cleanup_rc=1
+  if [[ "$agent_rc" -eq 0 && "$target_rc" -eq 0 && "$object_rc" -eq 0 && "$create_rc" -eq 0 && "$fixed_port" =~ ^[0-9]+$ && "$normal_port" =~ ^[0-9]+$ ]]; then
     setup_rc=0
     set +e
-    pq_ssh "$SERVER" "sudo python3 -c \"import sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute(\'SELECT s.name,s.public_port,m.pool_class FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id WHERE s.name IN (?,?) AND s.released=0 ORDER BY s.name\', (\'$fixed_rs\',\'$normal_rs\')).fetchall(); print(rows); d={r[0]:r for r in rows}; assert d[\'$fixed_rs\'][2]==\'fixed-tcp\'; assert d[\'$normal_rs\'][2]==\'normal\'; assert d[\'$fixed_rs\'][1] != d[\'$normal_rs\'][1]\"" >>"$evidence" 2>&1
+    pq_ssh "$SERVER" "sudo python3 -" >>"$evidence" 2>&1 <<PY
+import sqlite3
+c=sqlite3.connect('/var/lib/drlink/drlink.db')
+rows=c.execute('SELECT s.name,s.public_port,m.pool_class FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id WHERE s.name IN (?,?) AND s.released=0 ORDER BY s.name', ('$fixed_rs','$normal_rs')).fetchall()
+print(rows)
+d={r[0]:r for r in rows}
+assert d['$fixed_rs'][2]=='fixed-tcp'
+assert d['$normal_rs'][2]=='normal'
+assert d['$fixed_rs'][1] != d['$normal_rs'][1]
+PY
     pool_ok=$?
 
     pq_ssh "$PQ_AWS" "curl -fsS --max-time 15 http://${SERVER_IP}:$fixed_port/ | grep -q fixed-tcp-ok" >>"$evidence" 2>&1
     byte_ok=$?
+
+    pq_external_source_is_proven "$fixed_port" >>"$evidence" 2>&1
+    external_ok=$?
+    pq_note "$(grep "^EXTERNAL_SOURCE " "$evidence" | tail -n1)"
 
     # Capture latency/concurrency evidence while the Fixed TCP endpoint is live.
     pq_ssh "$PQ_AWS" "python3 -" >"$tcp_perf_raw" 2>>"$evidence" <<PY
@@ -1848,52 +1974,75 @@ PY
     local perf_rc=$?
     if [[ "$perf_rc" -ne 0 ]]; then byte_ok=1; fi
 
-    # Disable must close the endpoint; re-enable must retain the same allocation.
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' disabled" >>"$evidence" 2>&1
+    # Disable must close the endpoint; re-enable must retain the same allocation and answer again.
+    pq_fixed_step disable "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' disabled"
     local disable_cmd_rc=$?
-    pq_ssh "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/" >>"$evidence" 2>&1
-    local disabled_traffic_rc=$?
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled" >>"$evidence" 2>&1
+    PQ_FAILURE_EXPECTED=1 pq_fixed_step disabled-traffic "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/"
+    local disabled_traffic_rc=$? closed=1
+    # Refused, no answer or cut off. Any other failure (ssh itself: 255) says nothing about the endpoint.
+    case "$disabled_traffic_rc" in 7|28|52|56) closed=0 ;; esac
+    pq_fixed_step enable "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled"
     local enable_cmd_rc=$?
     local fixed_port_after
-    fixed_port_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
-    if [[ "$disable_cmd_rc" -eq 0 && "$disabled_traffic_rc" -ne 0 && "$enable_cmd_rc" -eq 0 && "$fixed_port_after" == "$fixed_port" ]]; then disable_ok=0; fi
+    fixed_port_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" </dev/null | tr -d '\r\n')"
+    pq_fixed_step enabled-traffic "$PQ_AWS" "for try in 1 2 3 4 5 6 7 8; do curl -fsS --max-time 8 http://${SERVER_IP}:$fixed_port/ | grep fixed-tcp-ok && exit 0; sleep 4; done; exit 1"
+    local enabled_traffic_rc=$?
+    pq_note "FIXED_TCP_DISABLE disable_rc=$disable_cmd_rc traffic_rc=$disabled_traffic_rc enable_rc=$enable_cmd_rc port=$fixed_port port_after=$fixed_port_after traffic_after_rc=$enabled_traffic_rc"
+    if [[ "$disable_cmd_rc" -eq 0 && "$closed" -eq 0 && "$enable_cmd_rc" -eq 0 && "$fixed_port_after" == "$fixed_port" && "$enabled_traffic_rc" -eq 0 ]]; then disable_ok=0; fi
 
-    # Existing normal Remote Service must reject an in-place move to Fixed TCP.
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled" >>"$evidence" 2>&1
-    local cross_rc=$?
-    if [[ "$cross_rc" -ne 0 ]]; then cross_pool_ok=0; fi
+    # Existing normal Remote Service must reject an in-place move to Fixed TCP: confirmed in a terminal, refused for the
+    # pool and for nothing else, and left as it was.
+    local cross_out cross_cmd_rc cross_rc=1 raw_normal_after
+    cross_out="$(pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled" 2>&1)"
+    cross_cmd_rc=$?
+    { echo "### cross-pool on $PQ_BASELINE"; printf '%s\n' "$cross_out"; echo "### cross-pool rc=$cross_cmd_rc"; } >>"$evidence"
+    if [[ "$cross_cmd_rc" -ne 0 && "$cross_cmd_rc" -ne 255 && "$cross_out" == *"The Service type cannot be changed between standard TCP and Fixed TCP"* ]]; then cross_rc=0; fi
+    raw_normal_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'" </dev/null | tr -d '\r' | grep -E '^(Endpoint|Service) *:' | tr '\n' ' ')"
+    pq_note "FIXED_TCP_CROSS_POOL refusal_rc=$cross_rc after=[$raw_normal_after]"
+    if [[ "$cross_rc" -eq 0 && "$raw_normal_after" == *"$raw_normal"* && "$raw_normal_after" == *"$normal_obj"* ]]; then cross_pool_ok=0; fi
     set -uo pipefail
   fi
 
   set +e
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_ssh "$PQ_BASELINE" "pkill -f 'http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f 'http.server $normal_target_port' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
+  pq_ssh "$PQ_BASELINE" "pkill -f '^python3 -m http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f '^python3 -m http.server $normal_target_port' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
   local agent_cleanup_rc=$?
   pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
   local server_cleanup_rc=$?
   set -uo pipefail
-  if [[ "$agent_cleanup_rc" -eq 0 && "$server_cleanup_rc" -eq 0 ]]; then cleanup_rc=0; fi
+  pq_fixed_step left-on-agent "$PQ_BASELINE" "list=\"\$(sudo /usr/local/bin/drlink show remote-services)\" || exit 1; ! grep -E '$fixed_rs|$normal_rs' <<<\"\$list\" && ! pgrep -fa '^python3 -m http.server ($fixed_target_port|$normal_target_port)'"
+  local agent_left_rc=$?
+  pq_fixed_step left-on-server "$SERVER" "list=\"\$(sudo /usr/local/bin/drlink show service-objects)\" || exit 1; ! grep -E '$fixed_obj|$normal_obj' <<<\"\$list\""
+  local server_left_rc=$?
+  if [[ "$agent_cleanup_rc" -eq 0 && "$server_cleanup_rc" -eq 0 && "$agent_left_rc" -eq 0 && "$server_left_rc" -eq 0 ]]; then cleanup_rc=0; fi
 
   pq_sample_server_resources "$OUT/resources/tcp-egress-after.json"
   echo "FIXED_TCP_SETUP_RC=$setup_rc" | tee -a "$PROD_QUAL_GATES"
+  echo "FIXED_TCP_EXTERNAL_RC=$external_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_POOL_RC=$pool_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_BYTE_RC=$byte_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_DISABLE_RC=$disable_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_CROSS_POOL_RC=$cross_pool_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_CLEANUP_RC=$cleanup_rc" | tee -a "$PROD_QUAL_GATES"
-  if [[ "$setup_rc" -eq 0 && "$pool_ok" -eq 0 && "$byte_ok" -eq 0 && "$disable_ok" -eq 0 && "$cross_pool_ok" -eq 0 && "$cleanup_rc" -eq 0 ]]; then
+  # A failed preparation is a FAIL, and what it kept from running is NOT_RUN: neither a pass nor a finding of its own.
+  local ran=PASS
+  if [[ "$setup_rc" -eq 0 ]]; then
+    pq_gate FIXED_TCP_PREPARATION PASS
+    if [[ "$external_ok" -eq 0 ]]; then pq_gate FIXED_TCP_EXTERNAL_SOURCE PASS; else pq_gate FIXED_TCP_EXTERNAL_SOURCE FAIL; fi
+    if [[ "$pool_ok" -eq 0 ]]; then ran=PASS; else ran=FAIL; fi; pq_gate FIXED_TCP_POOL_SEPARATION "$ran"
+    if [[ "$disable_ok" -eq 0 ]]; then ran=PASS; else ran=FAIL; fi; pq_gate FIXED_TCP_DISABLE_REENABLE "$ran"
+    if [[ "$cross_pool_ok" -eq 0 ]]; then ran=PASS; else ran=FAIL; fi; pq_gate FIXED_TCP_CROSS_POOL_REJECT "$ran"
+  else
+    pq_gate FIXED_TCP_PREPARATION FAIL
+    for gate in FIXED_TCP_EXTERNAL_SOURCE FIXED_TCP_POOL_SEPARATION FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT; do pq_gate "$gate" NOT_RUN; done
+  fi
+  # The two overall gates need every single part, as before.
+  if [[ "$setup_rc" -eq 0 && "$external_ok" -eq 0 && "$pool_ok" -eq 0 && "$byte_ok" -eq 0 && "$disable_ok" -eq 0 && "$cross_pool_ok" -eq 0 && "$cleanup_rc" -eq 0 ]]; then
     pq_gate FIXED_TCP_REMOTE_SERVICE_REAL PASS
-    pq_gate FIXED_TCP_POOL_SEPARATION PASS
-    pq_gate FIXED_TCP_DISABLE_REENABLE PASS
-    pq_gate FIXED_TCP_CROSS_POOL_REJECT PASS
     pq_gate FIXED_TCP_REMOTE_SERVICE_QUALIFICATION PASS
   else
     pq_gate FIXED_TCP_REMOTE_SERVICE_REAL FAIL
-    pq_gate FIXED_TCP_POOL_SEPARATION FAIL
-    pq_gate FIXED_TCP_DISABLE_REENABLE FAIL
-    pq_gate FIXED_TCP_CROSS_POOL_REJECT FAIL
     pq_gate FIXED_TCP_REMOTE_SERVICE_QUALIFICATION FAIL
   fi
   # Merge Fixed TCP timing into baseline; null metrics must not PASS when TCP qual PASS.
@@ -1985,24 +2134,67 @@ PY
 # ---------------------------------------------------------------------------
 # Soak
 # ---------------------------------------------------------------------------
+# soak_availability OK FAILED UNEXPLAINED : a failed probe counts against the product unless the same request, sent
+# by the Server itself without DRLink at that moment, failed as well (the Internet or the target was away).
+soak_availability() {
+  [[ "$1" -gt 0 && "$3" -eq 0 && "$2" -lt $(( $1 / 5 + 1 )) ]]
+}
+
+# Both ends record the first packets of every connection of the soak, and the Server its queues and services. A failure can
+# then be placed on the network or on the Server. Nothing of the measurement or of its limits depends on it.
+soak_record_start() {
+  local dir="$1" host
+  SOAK_RECORDERS=()
+  mkdir -p "$dir"
+  for host in "$SERVER" "${LINUX_CLIENTS[@]}"; do
+    pq_ssh "$host" "sudo -n timeout $((SOAK_SECONDS + 90)) tcpdump -i any -n -l -tt 'tcp port ${EGRESS_PORT} and tcp[tcpflags] & (tcp-syn|tcp-rst) != 0'" \
+      >"$dir/$host.syn" 2>"$dir/$host.err" </dev/null &
+    SOAK_RECORDERS+=($!)
+  done
+  soak_server_state "$dir" start
+}
+
+soak_server_state() {
+  pq_ssh "$SERVER" "date -u +%FT%TZ; nstat -az TcpExtListenOverflows TcpExtListenDrops TcpExtTCPReqQFullDrop; ss -Hltn '( sport = :${EGRESS_PORT} )'; systemctl show -p Id,ActiveState,NRestarts,MainPID,ActiveEnterTimestamp drlink-egress drlink-access drlink-server" \
+    >"$1/server-state-$2.txt" 2>&1 </dev/null || true
+}
+
+soak_record_stop() {
+  local dir="$1" since="$2" pid host
+  soak_server_state "$dir" end
+  pq_ssh "$SERVER" "sudo -n journalctl --no-pager -o short-iso-precise --since '@$since' -u 'drlink-*'" >"$dir/server-journal.txt" 2>&1 </dev/null || true
+  for pid in "${SOAK_RECORDERS[@]}"; do wait "$pid" 2>/dev/null; done
+  for host in "$SERVER" "${LINUX_CLIENTS[@]}"; do
+    grep -q 'listening on' "$dir/$host.err" 2>/dev/null || pq_note "SOAK_NOT_RECORDED $host: $(head -n1 "$dir/$host.err" 2>/dev/null)"
+  done
+}
+
 phase_soak() {
   pq_note "==== SOAK ${SOAK_SECONDS}s ===="
   ensure_egress_listener || true
   start_resource_sampler
   pq_sample_server_resources "$OUT/resources/soak-start.json"
   local end=$(( $(date +%s) + SOAK_SECONDS ))
-  local probe_ok=0 probe_fail=0
-  local soak_probe_log="$OUT/extended/soak-probes.env"
+  local probe_ok=0 probe_fail=0 probe_unexplained=0
+  local soak_probe_log="$OUT/extended/soak-probes.env" soak_failures="$OUT/extended/soak-failures.tsv"
   : >"$soak_probe_log"
+  printf 'utc\thost\tanswer\tserver_direct\tstarted\n' >"$soak_failures"
+  local soak_record="$OUT/extended/soak-record" soak_since
+  soak_since="$(date +%s)"
+  soak_record_start "$soak_record"
   while [[ "$(date +%s)" -lt "$end" ]]; do
     local host pids=()
     for host in "${LINUX_CLIENTS[@]}"; do
       (
-        code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/" 2>/dev/null || echo 000)"
-        if [[ "$code" == "200" ]]; then
-          exit 0
-        fi
-        exit 1
+        started="$(date +%s)"
+        code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code} connect=%{time_connect} total=%{time_total}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ 2>&1" 2>/dev/null)" \
+          || code="${code:-no answer over ssh}"
+        [[ "$code" == 200\ * ]] && exit 0
+        soak_server_state "$soak_record" "$started-$host"
+        direct="$(pq_ssh "$SERVER" "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://example.com/" 2>/dev/null || echo 000)"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$host" "$(tr '\t\n' '  ' <<<"$code")" "${direct:-none}" "$started" >>"$soak_failures"
+        [[ "$direct" == "200" ]] && exit 1
+        exit 3
       ) &
       pids+=($!)
     done
@@ -2018,14 +2210,21 @@ phase_soak() {
         probe_ok=$((probe_ok + 1))
       else
         probe_fail=$((probe_fail + 1))
+        [[ "$rc" -eq 3 ]] || probe_unexplained=$((probe_unexplained + 1))
       fi
     done
     sleep 5
   done
   echo "SOAK_PROBE_OK=$probe_ok" | tee -a "$soak_probe_log" "$PROD_QUAL_GATES"
   echo "SOAK_PROBE_FAIL=$probe_fail" | tee -a "$soak_probe_log" "$PROD_QUAL_GATES"
+  echo "SOAK_PROBE_UNEXPLAINED=$probe_unexplained" | tee -a "$soak_probe_log" "$PROD_QUAL_GATES"
   pq_sample_server_resources "$OUT/resources/soak-end.json"
   stop_resource_sampler
+  soak_record_stop "$soak_record" "$soak_since"
+  if [[ "$probe_fail" -gt 0 ]]; then
+    python3 "$ROOT/tests/lib/soak-failure-cause.py" "$soak_record" "$soak_failures" "$SERVER" >"$OUT/extended/soak-failure-causes.txt" 2>&1
+    pq_note "$(sed 's/^/SOAK_FAILURE /' "$OUT/extended/soak-failure-causes.txt")"
+  fi
   echo "SOAK_DURATION=${SOAK_SECONDS}s" | tee -a "$PROD_QUAL_GATES"
   local resource_ok=0
   set +e
@@ -2050,19 +2249,14 @@ PY
   set -uo pipefail
   # Require both availability and resource stability. Decisive probes must not be || true'd away.
   local avail_ok=0
-  if [[ "$probe_ok" -gt 0 ]]; then
-    # Fail closed when failures dominate successes (availability problem).
-    if [[ "$probe_fail" -eq 0 ]] || [[ "$probe_fail" -lt $((probe_ok / 5 + 1)) ]]; then
-      avail_ok=1
-    fi
-  fi
+  soak_availability "$probe_ok" "$probe_fail" "$probe_unexplained" && avail_ok=1
   if [[ "$SOAK_SECONDS" -lt 3600 ]]; then
     pq_note "SOAK_UNQUALIFIED: shorter development measurement; 3600s required"
     pq_gate SOAK_TEST NOT_RUN
   elif [[ "$resource_ok" -eq 1 && "$avail_ok" -eq 1 ]]; then
     pq_gate SOAK_TEST PASS
   else
-    pq_note "SOAK_FAIL resource_ok=$resource_ok avail_ok=$avail_ok probe_ok=$probe_ok probe_fail=$probe_fail"
+    pq_note "SOAK_FAIL resource_ok=$resource_ok avail_ok=$avail_ok probe_ok=$probe_ok probe_fail=$probe_fail unexplained=$probe_unexplained (see extended/soak-failures.tsv)"
     pq_gate SOAK_TEST FAIL
   fi
 }

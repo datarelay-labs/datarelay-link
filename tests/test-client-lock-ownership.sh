@@ -132,4 +132,32 @@ PATH="$BIN" frp_release_client_lock
 PATH="$ORIG_PATH"
 pass "old unpublished mkdir lock expires"
 
+# A mkdir that takes a directory made by another one meanwhile for its own (uutils, Ubuntu 26.04) gives the
+# lock to one process only. Here another process publishes itself while this one is inside mkdir.
+sleep 60 &
+other=$!
+rm -f "$BIN/mkdir"
+cat >"$BIN/mkdir" <<LATE
+#!$(command -v bash)
+for dir; do :; done
+if [[ "\$dir" == "$LOCK" ]]; then "$(command -v mkdir)" "\$dir"; echo $other >"\$dir/pid"; exit 0; fi
+exec "$(command -v mkdir)" "\$@"
+LATE
+chmod 755 "$BIN/mkdir"
+if PATH="$BIN" frp_acquire_client_lock 2>/dev/null; then
+  fail "took the lock of a live owner after mkdir"
+fi
+[[ "$(cat "$LOCK/pid")" == "$other" ]] || fail "the owner of the lock was overwritten"
+kill "$other"; wait "$other" 2>/dev/null || true
+rm -rf "$LOCK"
+pass "mkdir alone does not give the lock"
+
+# "exec 9>&- 2>/dev/null" without a command also sends every later error message of the shell to /dev/null.
+shown="$( { frp_acquire_client_lock && frp_release_client_lock && echo "a later error" >&2; } 2>&1)"
+[[ "$shown" == "a later error" ]] || fail "no error message is shown after the lock was released: $shown"
+if grep -nE '(^|[[:space:];])exec [^|;}]*[<>]&-[[:space:]]+2>' "$ROOT"/*.sh "$ROOT"/lib/*.sh "$ROOT"/tools/frp-update "$ROOT"/tools/frp-client; then
+  fail "an exec that closes a file also silences the errors that follow"
+fi
+pass "errors stay visible after the lock is released"
+
 echo "PASS test-client-lock-ownership"

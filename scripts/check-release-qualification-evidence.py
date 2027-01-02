@@ -15,10 +15,6 @@ from urllib.parse import urlsplit
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-SSH_EXCEPTION_RE = re.compile(r"^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS|UBUNTU24)_SSH$")
-BAD_GATE_VALUES = {"FAIL", "BLOCKED", "NOT_RUN"}
-
-
 def git_head(root: Path) -> str:
     proc = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "HEAD"],
@@ -29,6 +25,17 @@ def git_head(root: Path) -> str:
     if proc.returncode != 0:
         raise ValueError("unable to resolve repository HEAD")
     return proc.stdout.strip().lower()
+
+
+def mandatory_pass_gate_names(root: Path) -> tuple[str, ...]:
+    common = root / "tests/lib/prod-qual-common.sh"
+    proc = subprocess.run(
+        ["bash", "-c", 'source "$1"; pq_required_pass_gate_names', "bash", str(common)],
+        check=False, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise ValueError("unable to read mandatory qualification gate list")
+    return tuple(line for line in proc.stdout.splitlines() if line)
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -207,14 +214,24 @@ def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endp
         "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
         pass_name: "PASS",
     }
+    try:
+        required.update({key: "PASS" for key in mandatory_pass_gate_names(root)})
+    except (OSError, ValueError) as exc:
+        errors.append(str(exc))
     for key, want in required.items():
         got = str(gates.get(key) or "")
         if got.lower() != want.lower():
             errors.append(f"{pass_name} gate {key} must be {want}, got {got or '<missing>'}")
     for key, value in gates.items():
         value_s = str(value)
-        if value_s in BAD_GATE_VALUES and not SSH_EXCEPTION_RE.fullmatch(str(key)):
+        if value_s in {"FAIL", "BLOCKED", "NOT_RUN"}:
             errors.append(f"{pass_name} contains terminal blocking gate {key}={value_s}")
+            continue
+        expected = required.get(key)
+        if expected is None and key not in ("FROZEN_HEAD", f"{pass_name}_HEAD", "END_HEAD", "HEAD_UNCHANGED"):
+            expected = "PASS"
+        if expected is not None and value_s.lower() != expected.lower():
+            errors.append(f"{pass_name} gate {key} must be {expected}, got {value}")
     evidence_paths = summary.get("evidence_paths")
     if not isinstance(evidence_paths, dict):
         errors.append(f"{pass_name} summary evidence_paths must be an object")

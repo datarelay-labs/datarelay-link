@@ -7,9 +7,10 @@
   <key>ProgramArguments</key>
   <array>
     <string>@LAUNCHER@</string>
-    <string>@FRPC@</string>
-    <string>-c</string>
+    <string>@PYTHON@</string>
+    <string>@SUPERVISOR@</string>
     <string>@CONFIG@</string>
+    <string>@FRPC@</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

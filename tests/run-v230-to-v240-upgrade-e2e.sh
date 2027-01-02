@@ -682,11 +682,15 @@ fi
 
 # Runtime health after upgrade
 set +e
-pq_ssh "$SERVER" 'sudo drlink system diagnostics >/tmp/drlink-doctor-upgrade.txt 2>&1; sudo drlink show status >/tmp/drlink-status-upgrade.txt 2>&1; systemctl is-active drlink-server drlink-allocator drlink-access drlink-egress; systemctl cat drlink-tcp-egress >/dev/null 2>&1; echo TCP_UNIT_RC=$?'
+runtime_health_fn="$(declare -f pq_runtime_health_check)"
+pq_ssh "$SERVER" 'sudo bash -s' <<EOF
+$runtime_health_fn
+pq_runtime_health_check /tmp/drlink-doctor-upgrade
+EOF
 rt_rc=$?
 set -uo pipefail
-pq_ssh "$SERVER" 'sudo cat /tmp/drlink-doctor-upgrade.txt' >"$OUT/doctor.txt" || true
-pq_ssh "$SERVER" 'sudo cat /tmp/drlink-status-upgrade.txt' >"$OUT/status.txt" || true
+pq_ssh "$SERVER" 'sudo cat /tmp/drlink-doctor-upgrade-diagnostics.txt' >"$OUT/doctor.txt" || true
+pq_ssh "$SERVER" 'sudo cat /tmp/drlink-doctor-upgrade-status.txt' >"$OUT/status.txt" || true
 if [[ "$rt_rc" -eq 0 ]]; then
   pq_gate UPGRADE_RUNTIME_HEALTH PASS
 else
@@ -715,13 +719,19 @@ reboot_ok=0
 for _ in $(seq 1 60); do
   sleep 5
   boot_after="$(pq_ssh "$SERVER" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
-  if [[ -n "$boot_after" && "$boot_after" != "$boot_before" ]] \
-    && pq_ssh "$SERVER" 'sudo drlink system diagnostics >/tmp/drlink-doctor-a019-reboot.txt 2>&1 && systemctl is-active --quiet drlink-server drlink-allocator drlink-access drlink-egress'; then
-    reboot_ok=1
-    break
+  if [[ -n "$boot_after" && "$boot_after" != "$boot_before" ]]; then
+    runtime_health_fn="$(declare -f pq_runtime_health_check)"
+    if pq_ssh "$SERVER" 'sudo bash -s' <<EOF
+$runtime_health_fn
+pq_runtime_health_check /tmp/drlink-doctor-a019-reboot
+EOF
+    then
+      reboot_ok=1
+      break
+    fi
   fi
 done
-pq_ssh "$SERVER" 'sudo cat /tmp/drlink-doctor-a019-reboot.txt 2>/dev/null || true' >"$OUT/doctor-after-reboot.txt" || true
+pq_ssh "$SERVER" 'sudo cat /tmp/drlink-doctor-a019-reboot-diagnostics.txt 2>/dev/null || true' >"$OUT/doctor-after-reboot.txt" || true
 if [[ "$reboot_ok" -eq 1 ]]; then
   pq_gate UPGRADE_REBOOT_RECOVERY PASS
 else

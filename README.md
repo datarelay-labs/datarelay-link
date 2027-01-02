@@ -15,7 +15,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/development-v2.4.0-F59E0B?style=flat-square" alt="Development target v2.4.0">
   <img src="https://img.shields.io/badge/channel-development-64748B?style=flat-square" alt="Release channel development">
-  <img src="https://img.shields.io/badge/FRP-v0.71.0-2563EB?style=flat-square" alt="FRP v0.71.0">
+  <img src="https://img.shields.io/badge/FRP-v0.72.1-2563EB?style=flat-square" alt="FRP v0.72.1">
   <img src="https://img.shields.io/badge/license-Source%20Available-111827?style=flat-square" alt="Source Available">
   <img src="https://img.shields.io/badge/management-CLI--first-7C3AED?style=flat-square" alt="CLI-first">
 </p>
@@ -73,8 +73,8 @@ AI Access: WHITELIST only, deny-by-default
 ConfigurationBundle
 ```
 
-Initial policy state is plane-specific: Remote Access has effective access
-ALLOW with No Policy / No Rules; Internet Access and AI Access deny by default.
+Every plane denies by default: with No Policy / No Rules nobody gets access. The
+first guided publication asks who may connect to the Remote Services.
 Remote Access supports BLACKLIST and WHITELIST; Internet Access and AI Access
 support WHITELIST only. BLACKLIST means matching enabled Rules deny;
 WHITELIST means matching enabled Rules allow. Rules are not ordered and do not
@@ -87,9 +87,9 @@ it never creates connectivity.
 flowchart LR
     O["Operator / Approved Client"] --> P["Data Relay Link Server<br/>Public Endpoint"]
 
-    A["Managed Host A<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
-    B["Managed Host B<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
-    C["Managed Host C<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
+    A["Managed Host A<br/>NAT / Firewall"] -->|Outbound Link Control| P
+    B["Managed Host B<br/>NAT / Firewall"] -->|Outbound Link Control| P
+    C["Managed Host C<br/>NAT / Firewall"] -->|Outbound Link Control| P
 
     P --> S1["Remote Service SSH"]
     P --> S2["Remote Service HTTP / HTTPS"]
@@ -140,7 +140,7 @@ sudo drlink
 | **Server** | Managed Hosts, Network/Service/Permission Objects and Groups, Access Policies, Internet Access, MCP Server Settings / AI Access, Server ConfigurationBundle |
 | **Agent Host** | Local Agent lifecycle and Remote Services owned by that Agent Host, Agent ConfigurationBundle |
 
-Remote Service mutation is local to the Agent Host that owns it. Server inspection of Remote Service configuration is read-only. When a Remote Service destination is another host, the current Agent Host is the Relay Host.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it. When a Remote Service destination is another host, the current Agent Host is the Relay Host.
 
 ## Safe quick start / discovery
 
@@ -239,7 +239,7 @@ Technical capability name: **Controlled Egress**. Normal CLI/resource name: **In
 
 ### AI Access / MCP
 
-The next approved architecture is a Rust-native Universal MCP Bridge & Server with exactly four target clients: ChatGPT Web, Claude Web, Claude Code and Codex. It replaces the Python public MCP server after real-client parity and state-preserving upgrade qualification; the existing Control Plane, Agent and relay contracts remain. See the [roadmap](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). This is planned, not a current support claim.
+The Rust-native Universal MCP Bridge & Server is integrated at the approved hybrid boundary for ChatGPT Web, Claude Web, Claude Code and Codex. Python remains the control, identity, policy and durable-state authority. Installed-package, real-client parity and state-preserving upgrade qualification remain open; source integration is not a support or release claim. See the [roadmap](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).
 
 MCP Bridge is included in the v2.4.0 **target** and must be qualified before any stable release. It is not an already released stable capability. The current release blocker is real ChatGPT owner/UI OAuth/consent acceptance on a currently supported full-MCP plan/surface through the public MCP endpoint; machine-side MCP conformance alone is not sufficient.
 
@@ -281,11 +281,11 @@ There is no single distributed Server+multi-Agent transaction. Bundle omission m
 ```text
 PROJECT_VERSION=2.4.0
 RELEASE_CHANNEL=development
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 ```
 
 Current project version: **2.4.0**<br>
-Current pinned FRP version: **v0.71.0**
+Current pinned Relay Engine (FRP) version: **v0.72.1**
 
 This repository tree is the **v2.4.0 development target** on branch
 [`feature/v2.4.0-final-product-closure`](https://github.com/datarelay-labs/datarelay-link/tree/feature/v2.4.0-final-product-closure).
@@ -365,6 +365,14 @@ automatic firewall / DNS management
 
 See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling terms and plain-language summary.
 
-## Planned restricted-network Agent deployment
+## Restricted-network Agent deployment
 
-Owner-approved roadmap: mandatory Server-mediated Agent installation, dependency downloads, update and repair in both Direct and Enterprise single-443, regardless of Internet reachability. Reuse existing Controlled Egress under a short-lived enrollment/Agent grant when external dependencies are needed; optional Agent-local customer CONNECT proxy is independent. No external direct-download fallback or new public port. Existing package managers resolve dependencies; no new proxy engine, package catalog, mirror or cache. Direct and single-443 use configured existing endpoints; no OS-wide settings. See [Roadmap](docs/DATA_RELAY_ROADMAP.md) and [Installation](docs/INSTALLATION.md). Not yet fully implemented or qualified.
+Agent installation, dependency downloads, update and repair are routed through the configured DRLink Server in both Direct and Enterprise single-443. A short-lived enrollment/Agent grant scopes repository access; the optional Agent-local customer CONNECT proxy is independent. There is no direct-upstream fallback or new public port. Existing package managers resolve dependencies; no new proxy engine, package catalog, mirror or cache. See [Roadmap](docs/DATA_RELAY_ROADMAP.md) and [Installation](docs/INSTALLATION.md). Native installed-product and restricted-network acceptance remain separate qualification gates.
+
+## Native Runtime architecture roadmap (expanded)
+
+The [NRA-0–6 integrated roadmap](docs/DATA_RELAY_ROADMAP.md) records the selected Rust native source inventory as integrated at its approved hybrid boundaries. Python retains control, identity, policy, durable state, nonce and audit authority; official FRP stays Go; existing installation/recovery paths and Windows Job Objects remain. NRA-5A and NRA-4B are closed/retain decisions. Egress Worker stays opt-in pending its separate activation decision. Integrated packaging, measured performance, installed qualification and release gates remain open.
+
+## Unified Execution Identity
+
+The 2026-12-16 UEI target applies the existing AI Access model to Server-self and Managed Hosts with one approved existing default OS account per host and optional alternatives. Normal AI tasks need no account parameter or per-operation approval. Unconfigured/unsupported AI execution must deny without disrupting Remote or Internet Access; root/SYSTEM is never implicit. Link is not IAM/PAM/PEDM, and shell commands have the selected OS account’s actual authority. The source implementation is integrated; installed supported-platform and full-surface qualification remain open. See [Product Master](docs/PRODUCT_MASTER.md) and [UEI roadmap](docs/DATA_RELAY_ROADMAP.md).

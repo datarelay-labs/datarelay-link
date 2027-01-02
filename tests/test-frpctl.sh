@@ -46,7 +46,7 @@ Path(sys.argv[1]).write_text(json.dumps({
 PY
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.4.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
   cat >"$tree/etc/systemd/system/drlink-client.service" <<'EOF'
 [Unit]
@@ -106,7 +106,7 @@ ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml
 EOF
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.4.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 }
 
@@ -187,7 +187,7 @@ grep -q 'Remote Services' "$WORKDIR/client-status.out" || fail "client status re
 grep -q 'Data Relay Link: 1.4.0-dev' "$WORKDIR/client-version.out" || fail "client display identity"
 grep -q 'Channel: development' "$WORKDIR/client-version.out" || fail "client channel"
 grep -q 'Source HEAD: unknown' "$WORKDIR/client-version.out" || fail "client source head"
-grep -q 'Relay Engine (FRP): 0.71.0' "$WORKDIR/client-version.out" || fail "client engine version"
+grep -q 'Relay Engine (FRP): 0.72.1' "$WORKDIR/client-version.out" || fail "client engine version"
 grep -q 'Role: Agent Host' "$WORKDIR/client-version.out" || fail "client role"
 ! grep -q 'Project version' "$WORKDIR/client-version.out" || fail "legacy project version label"
 ! grep -q 'Bundle SHA256: unknown' "$WORKDIR/client-version.out" || fail "unknown bundle provenance"
@@ -252,6 +252,14 @@ export FRP_CTL_DRY_RUN=1
 grep -qx 'DISPATCH frp-project-update' "$WORKDIR/server-update-product.out"   || fail "server product update dispatch"
 "$CTL" system update engine >"$WORKDIR/server-update-engine.out"
 grep -qx 'DISPATCH frp-update' "$WORKDIR/server-update-engine.out"   || fail "server engine update dispatch"
+"$CTL" system update check-rollback >"$WORKDIR/server-update-check-rollback.out"
+grep -qx 'DISPATCH frp-project-update --rollback --check' "$WORKDIR/server-update-check-rollback.out"   || fail "server rollback pre-check dispatch"
+"$CTL" system update rollback >"$WORKDIR/server-update-rollback.out"
+grep -qx 'DISPATCH frp-project-update --rollback' "$WORKDIR/server-update-rollback.out"   || fail "server rollback dispatch"
+if "$CTL" system update rollback --yes >"$WORKDIR/server-update-rollback-opt.out" 2>&1; then
+  fail "rollback accepted an option"
+fi
+! grep -q 'DISPATCH' "$WORKDIR/server-update-rollback-opt.out" || fail "rollback option reached the updater"
 "$CTL" system backup /tmp/drlink-test-backup.tar.gz >"$WORKDIR/server-backup.out"
 grep -qx 'DISPATCH frp-backup /tmp/drlink-test-backup.tar.gz' "$WORKDIR/server-backup.out"   || fail "server backup dispatch"
 unset FRP_CTL_DRY_RUN

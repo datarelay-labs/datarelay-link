@@ -1,0 +1,16 @@
+{
+  "product": "2.4",
+  "approved": "2026-12-25",
+  "approved_by": "owner",
+  "single_light_command_p95_ms": 1000,
+  "mixed_load": {
+    "connected_agents": 100,
+    "concurrent_ai_commands": 30,
+    "initial_phase_seconds": 10,
+    "initial_phase_p95_ms": 3000,
+    "normal_phase_p95_ms": 2000
+  },
+  "minimum_repeated_runs": 3,
+  "soak_seconds": 3600,
+  "long_term_objective_p95_ms": 550
+}

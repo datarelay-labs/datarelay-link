@@ -141,14 +141,6 @@ def copy_health_check(src: Any, dest: dict) -> None:
     dest["health_check"] = hc
 
 
-def attach_health_check(item: dict, raw: Any) -> None:
-    hc = normalize_health_check(raw)
-    if hc is None:
-        item.pop("health_check", None)
-    else:
-        item["health_check"] = hc
-
-
 def health_check_toml_lines(hc: Any) -> list[str]:
     normalized = normalize_health_check(hc)
     if normalized is None:

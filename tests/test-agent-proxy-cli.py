@@ -119,7 +119,7 @@ class Probe(unittest.TestCase):
         srv, cfg = self.proxy()
         res = AP.probe_route(cfg, "https://127.0.0.1:%d" % self.port,
                              "127.0.0.1", self.port, self.ctx, timeout=5)
-        self.assertEqual([name for name, ok in res], ["management HTTPS", "FRP connection"])
+        self.assertEqual([name for name, ok in res], ["management HTTPS", "Link Control connection"])
         self.assertTrue(all(ok for _, ok in res))
         self.assertEqual(sum(1 for e in srv.events if e.startswith("OK CONNECT")), 2)
 

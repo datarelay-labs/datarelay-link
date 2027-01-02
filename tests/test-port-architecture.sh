@@ -24,6 +24,8 @@ reset_env() {
 export FRP_SERVER_SOURCED=1
 # shellcheck source=../install-server.sh
 . "$ROOT/install-server.sh"
+# The Ports that this machine uses itself are no subject of this test.
+frp_tcp_port_is_listening() { return 1; }
 
 assert_ports() {
   local label="$1"
@@ -261,7 +263,7 @@ assert 'proxyBindAddr = "0.0.0.0"' in toml
 assert 'transport.tls.force = false' in toml
 assert '[[httpPlugins]]' in toml
 assert 'name = "frp-access"' in toml
-assert 'NewUserConn' in toml
+assert 'ops = ["NewUserConn"]' in toml
 conf = Path(sys.argv[3]).read_text()
 assert 'location = "/~!frp"' in conf
 assert 'proxy_pass http://127.0.0.1:7000' in conf
@@ -272,7 +274,7 @@ assert 'proxy_ssl_server_name on' in conf
 assert 'proxy_ssl_name 203.0.113.10;' not in conf
 assert 'ssl_certificate /etc/drlink/pki/server.crt' in conf
 assert 'listen 443 ssl;' in conf
-assert 'ca\\.crt|healthz|enroll(?:/preflight)?|bootstrap/redeem|i/[^/?#]+|artifacts(?:/.*)?' in conf
+assert 'ca\\.crt|healthz|enroll(?:/preflight)?|artifacts(?:/.*)?' in conf
 assert 'return 404;' in conf
 # Catch-all must not proxy arbitrary paths to a localhost backend.
 idx = conf.find('location / {')
@@ -295,7 +297,7 @@ pass "NGINX_BACKEND_VERIFY_ON"
 # Public DNS hostname still verifies the loopback allocator as localhost.
 python3 "$ROOT/lib/frp_frontend.py" \
   --dest "$WORKDIR/frontend-dns.conf" \
-  --public-host frp.example.test \
+  --public-host link.example.test \
   --frontend-port 443 \
   --allocator-listen-port 6099 \
   --control-listen-port 7000 \
@@ -306,9 +308,9 @@ python3 - "$WORKDIR/frontend-dns.conf" <<'PY' || fail "dns public host backend i
 from pathlib import Path
 import sys
 conf = Path(sys.argv[1]).read_text()
-assert 'server_name frp.example.test;' in conf
+assert 'server_name link.example.test;' in conf
 assert 'proxy_ssl_name localhost;' in conf
-assert 'proxy_ssl_name frp.example.test;' not in conf
+assert 'proxy_ssl_name link.example.test;' not in conf
 assert 'proxy_ssl_verify on' in conf
 assert 'proxy_ssl_verify off' not in conf
 PY
@@ -473,7 +475,7 @@ resolve_server_settings >/dev/null
 frp_print_nat_summary >"$WORKDIR/s443-fw.out"
 grep -q 'TCP/443' "$WORKDIR/s443-fw.out" || fail "single443 firewall 443"
 grep -q '6000-6098' "$WORKDIR/s443-fw.out" || fail "single443 firewall services"
-grep -qi 'Do not expose the allocator backend' "$WORKDIR/s443-fw.out" || fail "single443 backend warning"
+grep -qi 'Do not expose the backend of enrollment and management' "$WORKDIR/s443-fw.out" || fail "single443 backend warning"
 if grep -E 'Public inbound:.*6099' "$WORKDIR/s443-fw.out"; then
   fail "single443 summary published allocator 6099"
 fi

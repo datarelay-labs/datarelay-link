@@ -44,6 +44,22 @@ class ZeroTouchDocContract(unittest.TestCase):
         self.assertIn('Readiness must verify reachability', doc)
         self.assertIn('downstream authenticated enrollment', doc)
 
+    def test_the_end_of_a_server_installation_follows_the_readiness(self):
+        """It sent everybody to Zero-Touch, also right below the line that it is NOT_READY, and gave one address twice."""
+        import re
+        import subprocess
+        install = (ROOT / 'install-server.sh').read_text()
+        self.assertEqual(len(re.findall(r'(?m)^Enrollment (?:HTTPS|public|address) *: \$\{FRP_ALLOCATOR_PUBLIC_URL\}$', install)), 1)
+        show = lambda state: subprocess.run(['bash', '-c', 'FRP_SERVER_SOURCED=1 . ./install-server.sh; FRP_ZERO_TOUCH_READINESS=%s frp_print_next_steps' % state],
+                                            cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        ready, waits = show('READY'), show('NOT_READY')
+        self.assertIn('\nConnect the first Managed Host', ready)
+        self.assertIn('\n  sudo drlink set enrollment zero-touch\n', ready)
+        self.assertIn('The Server is installed, but it cannot enroll hosts by Zero-Touch yet.', waits)
+        self.assertIn('sudo drlink system diagnostics', waits)
+        self.assertLess(waits.index('sudo drlink system diagnostics'), waits.index('sudo drlink set enrollment zero-touch'))
+        self.assertEqual(show('NOT_CHECKED'), ready)
+
     def test_help_and_real_e2e_cannot_reassert_automatic_long_fallback(self):
         # These public surfaces previously contradicted the compact-default
         # contract while the focused short-URL test was already green.

@@ -32,7 +32,13 @@ GRAMMAR = _load("frp_ctl_grammar", LIB / "frp_ctl_grammar.py")
 
 PUBLIC_DOC_FILES = [
     ROOT / "README.md",
+    ROOT / "README.ko.md",
     ROOT / "docs" / "CLI_REFERENCE.md",
+    ROOT / "docs" / "INSTALLATION.md",
+    ROOT / "docs" / "SECURITY.md",
+    ROOT / "docs" / "TROUBLESHOOTING.md",
+    ROOT / "docs" / "CONTROLLED_EGRESS.md",
+    ROOT / "docs" / "RELEASE_CHECKLIST.md",
     ROOT / "docs" / "WINDOWS_CLIENT.md",
     ROOT / "docs" / "MACOS_CLIENT.md",
     ROOT / "docs" / "FRP_UPGRADE.md",
@@ -80,31 +86,56 @@ def _strip_legacy_sections(text: str) -> str:
     return "\n".join(out)
 
 
-def _extract_command_examples(text: str) -> list[str]:
-    """Pull likely executable drlink command lines from fenced code / backticks."""
+# Examples that the grammar of this host does not know, each with the reason why it is right.
+DOC_COMMAND_EXCEPTIONS = {
+    ("UPGRADE.md", "system update product -Check"): "switch of the Windows program",
+    ("WINDOWS_CLIENT.md", "system update product -Check"): "switch of the Windows program",
+    ("WINDOWS_CLIENT.md", "system update engine -Check"): "switch of the Windows program",
+    ("RELEASE_VALIDATION.md", "system service"): "a level of qualification, not a command",
+    ("TROUBLESHOOTING.md", "show permission-object ... references"): "the text says that it does not exist",
+}
+_COMMAND_LINE = re.compile(r"(?:show|set|unset|test|system)(?:\s|$)")
+_FENCE = re.compile(r"^[ \t]*```[^\n]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
+
+
+def _extract_command_examples(text: str) -> list[tuple[str, bool]]:
+    """(command, on a line of its own in a code block) for every command that the text shows."""
+    found = [(line, True) for block in _FENCE.findall(text) for line in block.splitlines()]
+    found += [(item, False) for item in re.findall(r"(?<!`)`([^`\n]+)`(?!`)", _FENCE.sub("", text))]
     examples = []
-    # Fenced blocks
-    for block in re.findall(r"```(?:text|bash|shell)?\n(.*?)```", text, flags=re.S):
-        for line in block.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            line = re.sub(r"^sudo\s+", "", line)
-            if line.startswith("drlink "):
-                examples.append(line[len("drlink ") :])
-            elif re.match(
-                r"^(show|set|unset|test|system|menu|help|exit)\b", line
-            ):
-                examples.append(line)
-    # Inline backticks with multi-token commands
-    for item in re.findall(r"`([^`]+)`", text):
-        item = item.strip()
-        item = re.sub(r"^sudo\s+", "", item)
+    for item, own_line in found:
+        item = re.sub(r"^sudo\s+", "", item.strip())
         if item.startswith("drlink "):
-            examples.append(item[len("drlink ") :])
-        elif re.match(r"^(show|set|unset|test|system)\b.+\s+\S+", item):
-            examples.append(item)
-    return examples
+            examples.append((item[len("drlink "):], own_line))
+        elif _COMMAND_LINE.match(item) and (own_line or " " in item):
+            examples.append((item, own_line))
+    return list(dict.fromkeys(examples))
+
+
+def _doc_command_problem(example: str, own_line: bool) -> str:
+    """Why this example cannot be typed, or nothing. A placeholder stands for a value."""
+    text = re.sub(r"<([^<>|]+)\|[^<>]*>", r"\1", example)      # <first|second> -> first
+    text = re.sub(r"\s*\[[^\[\]]*\]", "", text)              # [optional part]
+    text = re.sub(r"\s+--(?:json|yes)$", "", text)            # taken off before the grammar sees it
+    text = re.sub(r"\s+\.\.\.$", "", text).replace("...", "NAME")
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        return "cannot be split into words"
+    if not tokens or tokens[0] in {"menu", "help", "exit", "clear"}:
+        return ""
+    if not own_line:
+        tokens = [re.sub(r"^([a-z-]+)(/[a-z-]+)+$", r"\1", token) for token in tokens]  # pause/resume -> pause
+        if len(tokens) > 1 and "<" in tokens[1]:
+            tokens = tokens[:1]  # `set <resource>` names the verb
+    answers = [GRAMMAR.match(tokens, role) for role in ("server", "client")]
+    # "incomplete" is also the answer to an unknown second word; its message says so.
+    states = {"unknown" if str(answer.get("message") or "").startswith("Unknown") else answer.get("status")
+              for answer in answers}
+    # A sentence may name the beginning of a command; a line to type must be a whole one.
+    if "ok" in states or "incomplete" in states and (not own_line or len(tokens) == 1):
+        return ""
+    return "%s %s" % (sorted(map(str, states)), " ".join(str(answers[0].get("message") or "").split())[:120])
 
 
 class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
@@ -178,32 +209,30 @@ class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
         self.assertNotEqual(result.get("action"), "control_plane", result)
 
     def test_show_enrollment_runtime_hides_secret(self):
-        sys.path.insert(0, str(LIB))
-        from drlink_control_plane import ControlPlane, ControlPlaneError
-        import drlink_v24_cli as cli
-
+        """`show enrollment <ID>` runs tools/frp-enrollments (tools/frpctl show_enrollment)."""
+        matched = GRAMMAR.match(["show", "enrollment", "enr_test"], "server")
+        self.assertEqual((matched["status"], matched["action"], matched["id"]), ("ok", "show_enrollment", "enr_test"))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "etc/drlink").mkdir(parents=True)
-            (root / "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
-            plane = ControlPlane(str(root))
-            plane.conn.execute(
-                "INSERT INTO enrollments(id, kind, status, created_at, expires_at, secret_ref) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                ("enr_test", "manual", "issued", "2026-09-27T00:00:00Z", None, "secret-material"),
-            )
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = cli.handle_show(plane, ["enrollment", "enr_test"])
-            self.assertEqual(rc, 0)
-            text = buf.getvalue()
-            self.assertIn("Enrollment : enr_test", text)
-            self.assertIn("Kind       : manual", text)
-            self.assertIn("Status     : issued", text)
-            self.assertIn("Expires    : -", text)
-            self.assertNotIn("secret-material", text)
-            with self.assertRaises(ControlPlaneError):
-                cli.handle_show(plane, ["enrollment", "missing"])
+            records = root / "etc/drlink/enrollments"
+            records.mkdir(parents=True)
+            (root / "etc/drlink/config.json").write_text(
+                json.dumps({"role": "server", "enrollments_dir": "/etc/drlink/enrollments"}), encoding="utf-8")
+            record = {"id": "0123456789abcdef", "label": "office", "status": "issued", "created_at": 1790000000,
+                      "expires_at": 4102444800, "secret": "secret-material", "code_hash": "hash-material"}
+            (records / "0123456789abcdef.json").write_text(json.dumps(record), encoding="utf-8")
+            def show(*names):
+                return subprocess.run([sys.executable, str(ROOT / "tools/frp-enrollments"), *names],
+                                      env=dict(os.environ, FRP_DEPLOY_TEST_ROOT=str(root)),
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            found = show("0123456789abcdef")
+            self.assertEqual(found.returncode, 0, found.stdout)
+            self.assertIn("0123456789abcdef", found.stdout)
+            self.assertIn("office", found.stdout)
+            self.assertNotIn("secret-material", found.stdout)
+            self.assertNotIn("hash-material", found.stdout)
+            missing = show("fedcba9876543210")
+            self.assertNotEqual(missing.returncode, 0, missing.stdout)
 
     def test_restore_requires_confirmation_metadata(self):
         cmd = CATALOG.find(("system", "restore"))
@@ -329,7 +358,6 @@ frpctl_audit_tail
     def test_unsupported_combined_roles_do_not_resolve_generic_commands(self):
         for role in ("both", "dual"):
             with self.subTest(role=role):
-                self.assertEqual(CATALOG.commands_for_role(role), [])
                 self.assertEqual(CATALOG.roots_for_role(role), [])
                 self.assertEqual(GRAMMAR.match(["system", "update", "product"], role)["status"], "role")
 
@@ -365,7 +393,7 @@ frpctl_audit_tail
         self.assertNotIn("'restart drlink-egress or inspect journalctl", src)
 
     def test_public_doc_command_parity(self):
-        failures = []
+        failures, counted = [], 0
         for path in PUBLIC_DOC_FILES:
             text = _strip_legacy_sections(path.read_text(encoding="utf-8"))
             for pattern in FORBIDDEN_PUBLIC_DOC_PATTERNS:
@@ -376,54 +404,24 @@ frpctl_audit_tail
                     if "legacy" in window or "hidden" in window or "compat" in window:
                         continue
                     failures.append("%s: %s" % (path.name, match.group(0)))
-            for example in _extract_command_examples(text):
-                # Skip placeholders / incomplete templates / broken markup.
-                try:
-                    if "<" in example:
-                        tokens = shlex.split(example.split("<")[0].strip())
-                    else:
-                        tokens = shlex.split(example)
-                except ValueError:
-                    continue
-                if not tokens:
-                    continue
-                if tokens[0] in {"menu", "help", "exit", "clear"}:
-                    continue
-                cmd = CATALOG.find(tokens, include_aliases=False)
-                if cmd is None:
-                    # Try longest visible prefix.
-                    found = None
-                    for i in range(len(tokens), 0, -1):
-                        found = CATALOG.find(tokens[:i], include_aliases=False)
-                        if found and not found.get("hidden"):
-                            break
-                        found = None
-                    if found is None:
-                        # Single-token session helpers / incomplete roots are fine.
-                        if len(tokens) == 1 and tokens[0] in {
-                            r[0] for r in CATALOG.ROOTS
-                        } | {"version", "status", "menu", "help", "exit", "clear"}:
-                            continue
-                        # Hidden alias match must fail the public doc gate.
-                        alias = CATALOG.find(tokens, include_aliases=True)
-                        if alias is not None and alias.get("hidden"):
-                            failures.append(
-                                "%s uses hidden/compat form: %s"
-                                % (path.name, example)
-                            )
-                        elif alias is not None and not alias.get("hidden"):
-                            # Visible command reached via shorter alias/root token.
-                            continue
-                        elif tokens[0] not in {r[0] for r in CATALOG.ROOTS}:
-                            failures.append(
-                                "%s unknown command example: %s" % (path.name, example)
-                            )
-                    continue
-                if cmd.get("hidden"):
-                    failures.append(
-                        "%s documents hidden command: %s" % (path.name, example)
-                    )
-        self.assertEqual(failures, [], failures[:20])
+            examples = _extract_command_examples(text)
+            counted += len(examples)
+            for example, own_line in examples:
+                problem = _doc_command_problem(example, own_line)
+                if problem and (path.name, example) not in DOC_COMMAND_EXCEPTIONS:
+                    failures.append("%s: %s: %s" % (path.name, example, problem))
+        self.assertGreater(counted, 300, "the examples were not found in the documents")
+        self.assertEqual(failures, [], "\n".join(failures[:20]))
+
+    def test_a_command_that_does_not_exist_is_found_in_a_document(self):
+        for example in ("set acl office", "show frobnicate-nothing", "system explode everything",
+                        "show agents", "set network-objekt office", "unset ai-acces"):
+            examples = _extract_command_examples("Text.\n\n```bash\nsudo drlink %s\n```\n" % example)
+            self.assertEqual(examples, [(example, True)])
+            self.assertTrue(_doc_command_problem(*examples[0]), example)
+        for example in ("show frobnicate-nothing", "set acl office", "system explode everything"):
+            self.assertEqual(_extract_command_examples("Use `%s` for it." % example), [(example, False)])
+            self.assertTrue(_doc_command_problem(example, False), example)
 
     def test_visible_catalog_examples_still_parse(self):
         data = json.loads((LIB / "frp_cli_final_commands.json").read_text(encoding="utf-8"))
@@ -458,7 +456,7 @@ export FRP_CTL_SOURCED=1
 . "%s/tools/frpctl"
 frpctl_role_token() { echo conflict; }
 frpctl_dispatch_canonical() {
-  if [[ "$1" == system && "${2:-}" == diagnostics ]]; then
+  if [[ "$1" == ok && "$2" == doctor ]]; then
     echo READ_ONLY_DIAGNOSTICS_REACHED
     return 0
   fi

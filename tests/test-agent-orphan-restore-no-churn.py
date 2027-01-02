@@ -47,11 +47,19 @@ SCHEMA = (
     " destination_client_id TEXT, enabled INTEGER, status TEXT, reason TEXT,"
     " runtime_verified INTEGER, endpoint_port INTEGER, pending_allocation INTEGER,"
     " delete_pending INTEGER, enrollment_seed INTEGER, updated_at TEXT);"
+    # Same shape as the control-plane schema (lib/drlink_control_db.py): the sticky
+    # Port-retirement guard read by agent_port_web_executions() lives here.
+    "CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
 )
 
 
 class FellThroughToFullReconcile(Exception):
     pass
+
+
+def full_reconcile(**_kwargs):
+    """The full pass opens its batch, also when nothing had to be demoted before it."""
+    raise FellThroughToFullReconcile
 
 
 def new_conn():
@@ -76,7 +84,7 @@ def make_plane(*, orphan=True, orphan_status="DEGRADED", orphan_verified=0,
     if orphan:
         add_row(conn, ORPHAN_NAME, ORPHAN_SERVICE, orphan_status, orphan_verified,
                 orphan_reason, 6003)
-    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False)
+    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False, batch=full_reconcile)
 
 
 def clone_plane(plane):
@@ -84,7 +92,7 @@ def clone_plane(plane):
     plane.conn.commit()  # a backup of an open write transaction never completes
     conn = new_conn()
     plane.conn.backup(conn)
-    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False)
+    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False, batch=full_reconcile)
 
 
 def snapshot(plane):
@@ -94,6 +102,8 @@ def snapshot(plane):
 
 class HeartbeatHarness(unittest.TestCase):
     missing_services = {ORPHAN_SERVICE}
+    destination_reason = None
+    still_installed = False
 
     def service_status(self, plane_db, svc_name):
         return ORPHAN_REASON if svc_name in self.missing_services else None
@@ -111,17 +121,17 @@ class HeartbeatHarness(unittest.TestCase):
         report = mock.Mock(side_effect=ack)
         patches = [
             mock.patch.object(v24, "project_enrolled_services_into_agent_catalog", return_value=[]),
-            mock.patch.object(v24, "repair_enrolled_lan_seed_destinations", return_value=[]),
             mock.patch.object(v24, "_bootstrap_seed_names", return_value=set()),
             mock.patch.object(v24, "detect_server_reachable", return_value=True),
             mock.patch.object(v24, "sync_agent_catalog_from_server"),
-            mock.patch.object(v24, "_destination_dependency_status", return_value=None),
+            mock.patch.object(v24, "_destination_dependency_status",
+                              side_effect=lambda _plane, _name, **ids: self.destination_reason if ids["destination_client_id"] == "b" else None),
             mock.patch.object(v24, "_service_dependency_status", side_effect=self.service_status),
             mock.patch.object(mgmt, "use_live_mgmt_path", return_value=True),
             mock.patch.object(mgmt, "report_remote_service_status_on_server", report),
             mock.patch.object(runtime, "verified_remote_service_status",
                               return_value=("HEALTHY", "")),
-            mock.patch.object(runtime, "desired_runtime_drift", return_value=False, create=True),
+            mock.patch.object(runtime, "desired_runtime_drift", return_value=self.still_installed),
             mock.patch.object(v24, "_reconcile_agent_from_server_status"),
             mock.patch.object(v24, "_demote_agent_runtime_for_reverification",
                               side_effect=FellThroughToFullReconcile),
@@ -233,6 +243,32 @@ class OrphanTransitionsStillReconcile(HeartbeatHarness):
         self.assertFalse(fell)
         self.assertEqual(snapshot(plane), before)
         self.assertEqual([c["name"] for c in claims], ["r25-echo-rs"])
+
+
+class DestinationThatLeadsNowhere(HeartbeatHarness):
+    """The same contract for a destination Managed Host that is revoked, retired or behind the same router."""
+    missing_services = ()
+    destination_reason = "Bound Managed Host destination is retired."
+
+    def plane(self, **row):
+        plane = make_plane(**row)
+        plane.conn.execute("UPDATE agent_remote_services SET destination_client_id='b' WHERE name=?", (ORPHAN_NAME,))
+        return plane
+
+    def test_a_recorded_one_does_not_replay_its_siblings_every_round(self):
+        plane = self.plane(orphan_reason=self.destination_reason)
+        before = snapshot(plane)
+        for _ in range(3):
+            fell, claims, result = self.heartbeat(plane)
+            self.assertFalse(fell)
+            self.assertEqual([c["name"] for c in claims], ["r25-echo-rs"])
+            self.assertEqual([a["reason"] for a in result["affected"]], [self.destination_reason])
+        self.assertEqual(snapshot(plane), before)
+
+    def test_a_new_or_recovered_one_and_a_proxy_that_is_still_there_are_reconciled(self):
+        self.assertTrue(self.heartbeat(self.plane(orphan_status="HEALTHY", orphan_verified=1, orphan_reason=""))[0])
+        self.still_installed = True
+        self.assertTrue(self.heartbeat(self.plane(orphan_reason=self.destination_reason))[0])
 
 
 class DependencyDegradeWriteIsIdempotent(unittest.TestCase):

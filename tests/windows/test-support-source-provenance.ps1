@@ -6,7 +6,7 @@ $exe=(Get-Process -Id $PID).Path
 $client=Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1'
 New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
 $source='a'*40; $content='b'*40; $engine='c'*64; $canary='F022_private_canary_not_for_support'
-@("PROJECT_VERSION=2.4.0",'FRP_VERSION=0.71.0','ROLE=AgentHost','RELEASE_CHANNEL=development',"SOURCE_HEAD=$source","CONTENT_SOURCE_HEAD=$content","FRP_SHA256_WINDOWS_AMD64=$engine","SENSITIVE_TOKEN=$canary") | Set-Content -LiteralPath (Join-Path $testRoot 'version')
+@("PROJECT_VERSION=2.4.0",'FRP_VERSION=0.72.1','ROLE=AgentHost','RELEASE_CHANNEL=development',"SOURCE_HEAD=$source","CONTENT_SOURCE_HEAD=$content","FRP_SHA256_WINDOWS_AMD64=$engine","SENSITIVE_TOKEN=$canary") | Set-Content -LiteralPath (Join-Path $testRoot 'version')
 $before=(Get-FileHash -Algorithm SHA256 (Join-Path $testRoot 'version')).Hash
 try {
     $out=& $exe -NoProfile -File $client system support-bundle 2>&1 | Out-String
@@ -25,7 +25,7 @@ try {
         Assert-FrpEqual $source $meta.provenance.source_head 'standalone archive exact source'
         Assert-FrpEqual $content $meta.provenance.content_source_head 'content source remains distinct'
         Assert-FrpEqual '2.4.0' $meta.provenance.project_version 'installed product version'
-        Assert-FrpEqual '0.71.0' $meta.provenance.relay_engine_version 'distinct engine version'
+        Assert-FrpEqual '0.72.1' $meta.provenance.relay_engine_version 'distinct engine version'
         Assert-FrpEqual $engine $meta.provenance.relay_engine_sha256 'public engine digest'
         Assert-FrpEqual 'development' $meta.provenance.release_channel 'installed channel'
         Assert-FrpEqual 'AgentHost' $meta.role 'current Agent Host role'

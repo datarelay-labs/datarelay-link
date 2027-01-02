@@ -31,6 +31,16 @@ print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "")
 PY
 }
 
+agent_facts() {
+  # What the installed Agent says of its version and identity, read by the
+  # functions the update itself uses. frp-client has no status command.
+  FRP_CLIENT_TOOL_SOURCED=1 bash -c '
+    source "$1/tools/frp-client"
+    echo "Project version : $(frp_client_installed_project_version)"
+    echo "Management identity : $(frp_identity_status)"
+  ' _ "$ROOT"
+}
+
 assert_mode() {
   local path="$1" expected="$2" mode
   mode="$(python3 - "$path" <<'PY'
@@ -57,7 +67,7 @@ if [ "$1" = verify ]; then
   exit 0
 fi
 if [ "$1" = --version ]; then
-  echo "frpc version 0.71.0"
+  echo "frpc version 0.72.1"
   exit 0
 fi
 exit 0
@@ -156,7 +166,7 @@ PY
   if [[ "$with_version" == "1" ]]; then
     cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.1.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
     chmod 644 "$tree/etc/drlink/version"
   fi
@@ -244,7 +254,7 @@ export FRP_CLIENT_TEST_ROOT="$LEGACY_STATUS_TREE"
 HOOK="$WORKDIR/legacy-status.hook"
 : >"$HOOK"
 export FRP_CLIENT_HOOK_LOG="$HOOK"
-"$ROOT/tools/frp-client" status >"$WORKDIR/legacy-status.out"
+agent_facts >"$WORKDIR/legacy-status.out"
 grep -q 'Project version : legacy / unknown' "$WORKDIR/legacy-status.out" || fail "legacy status version"
 grep -q 'Management identity : enrolled' "$WORKDIR/legacy-status.out" || fail "legacy status identity"
 if grep -qx enroll "$HOOK"; then fail "legacy status contacted allocator"; fi
@@ -313,12 +323,12 @@ NEW_CLIENT_SHA="$(file_sha "$ENROLLED/usr/local/bin/frp-client")"
 [[ "$NEW_CLIENT_SHA" != "$OLD_CLIENT_SHA" ]] || fail "old frp-client was not replaced"
 grep -q 'old-client' "$ENROLLED/usr/local/bin/frp-client" && fail "old frp-client content remains"
 grep -q 'Enrollment Code : NOT REQUIRED' "$WORKDIR/enrolled.out" || fail "enrollment not required message"
-grep -q 'frpc restarted  : NO' "$WORKDIR/enrolled.out" || fail "no restart message"
+grep -q 'Relay service restarted : NO' "$WORKDIR/enrolled.out" || fail "no restart message"
 grep -q 'Agent state     : preserved' "$WORKDIR/enrolled.out" || fail "state preserved message"
 grep -q "1.1.0 -> ${PROJECT_VERSION}" "$WORKDIR/enrolled.out" || fail "version transition"
 if grep -qx enroll "$HOOK"; then fail "upgrade contacted allocator"; fi
 if grep -qx restart "$HOOK"; then fail "upgrade restarted frpc"; fi
-"$ROOT/tools/frp-client" status >"$WORKDIR/enrolled-status.out"
+agent_facts >"$WORKDIR/enrolled-status.out"
 grep -q "Project version : ${PROJECT_VERSION}" "$WORKDIR/enrolled-status.out" || fail "status after upgrade"
 grep -q 'Management identity : enrolled' "$WORKDIR/enrolled-status.out" || fail "identity still enrolled"
 python3 - "$ENROLLED/etc/frp/client-state.json" <<'PY' || fail "ports after upgrade"
@@ -387,24 +397,13 @@ grep -q "legacy / unknown -> ${PROJECT_VERSION}" "$WORKDIR/legacy.out" || fail "
 grep -q 'Enrollment Code : NOT REQUIRED' "$WORKDIR/legacy.out" || fail "legacy upgrade asked for code"
 if grep -qi 'Enrollment Code:' "$WORKDIR/legacy.out"; then fail "legacy upgrade prompted for code"; fi
 if grep -qx enroll "$HOOK"; then fail "legacy upgrade contacted allocator"; fi
-"$ROOT/tools/frp-client" status >"$WORKDIR/legacy-after.out"
+agent_facts >"$WORKDIR/legacy-after.out"
 grep -q "Project version : ${PROJECT_VERSION}" "$WORKDIR/legacy-after.out" || fail "legacy status version after"
-grep -q 'Management identity : not established' "$WORKDIR/legacy-after.out" || fail "legacy identity still missing"
+grep -q 'Management identity : missing' "$WORKDIR/legacy-after.out" || fail "legacy identity still missing"
 
-# Later server-affecting apply still requires an Enrollment Code.
-python3 - "$LEGACY/etc/frp/client-state.json" "$WORKDIR/legacy-cand.json" <<'PY'
-import json, sys
-from pathlib import Path
-d = json.loads(Path(sys.argv[1]).read_text())
-d['services']['web']['enabled'] = True
-Path(sys.argv[2]).write_text(json.dumps(d, indent=2, sort_keys=True) + '\n')
-PY
-unset FRP_ENROLLMENT_CODE || true
-export FRP_CLIENT_CANDIDATE="$WORKDIR/legacy-cand.json"
-if "$ROOT/tools/frp-client" apply >"$WORKDIR/legacy-apply.out" 2>"$WORKDIR/legacy-apply.err"; then
-  fail "legacy apply after upgrade should still need enrollment"
-fi
-grep -qi 'Enrollment Code' "$WORKDIR/legacy-apply.out" "$WORKDIR/legacy-apply.err" || fail "legacy apply did not ask for enrollment"
+# The update leaves no way to change Remote Services beside drlink.
+if "$ROOT/tools/frp-client" apply >"$WORKDIR/legacy-apply.out" 2>&1; then fail "frp-client still applies changes"; fi
+grep -q "no command 'apply'.*sudo drlink" "$WORKDIR/legacy-apply.out" || fail "the removed apply does not name drlink"
 [[ ! -f "$LEGACY/etc/frp/client-identity.key" ]] || fail "failed apply created identity"
 assert_runtime_preserved "$LEGACY" "$WORKDIR/legacy.before" || fail "failed apply mutated runtime"
 pass "LEGACY_CLIENT_UPGRADE"
@@ -491,7 +490,7 @@ Path(sys.argv[1]).write_text(json.dumps({
   "phase": "commit",
   "mutation_started": True,
   "previous_version": "0.70.1",
-  "candidate_version": "0.71.0",
+  "candidate_version": "0.72.1",
   "snapshot_path": str(Path(sys.argv[1]).resolve().parent / "backups" / "frp-only"),
 }))
 PY
@@ -511,7 +510,7 @@ grep -q 'RECOVERY_REQUIRED' "$WORKDIR/frp-pending.out" "$WORKDIR/frp-pending.err
 # shellcheck disable=SC1091
 . "$ROOT/lib/frp-client-common.sh"
 if frp_client_upgrade_restore_tools "$FRP_PEND/var/lib/drlink/backups/frp-only" 2>"$WORKDIR/restore-refuse.err"; then
-  fail "restore_tools should refuse FRP binary backup"
+  fail "restore_tools should refuse Relay Engine (FRP) binary backup"
 fi
 grep -q 'missing manifest' "$WORKDIR/restore-refuse.err" || fail "restore_tools refuse reason"
 # After a successful recovery+upgrade the tools may refresh; the critical assertion is no wipe-from-frp-backup.

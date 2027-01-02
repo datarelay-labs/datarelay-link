@@ -26,11 +26,14 @@ grep -q 'systemctl enable drlink-client' "$ROOT/install-client.sh" || fail "clie
 python3 - "$ROOT/install-client.sh" <<'PY' || fail "lifecycle activation is not on the common post-state path"
 import sys
 text = open(sys.argv[1], encoding="utf-8").read()
-state_commit = text.index("frp_pending_enroll_clear")
+state_commit = text.index('frp_write_client_state "$(frp_client_state_path)" "$ALLOCATOR_URL"')
 intent = text.index("frp_client_set_lifecycle_intent running", state_commit)
 lifecycle = text.index("frp_client_converge_lifecycle_unit", intent)
 remote_promote = text.index("frp_client_activate_enrolled_services", lifecycle)
-assert state_commit < intent < lifecycle < remote_promote
+# An interrupted installation resumes until its last step has run.
+finished = text.index("frp_pending_enroll_clear", remote_promote)
+assert state_commit < intent < lifecycle < remote_promote < finished
+assert text.count("frp_pending_enroll_clear") == 1
 PY
 pass "INSTALL_CALLS_INDEPENDENT_LIFECYCLE_AND_AI_CONVERGE"
 
@@ -53,7 +56,7 @@ install_tree() {
   cat >"$tree/usr/local/bin/frpc" <<'EOF'
 #!/bin/sh
 if [ "$1" = verify ]; then exit 0; fi
-if [ "$1" = --version ]; then echo "frpc version 0.71.0"; exit 0; fi
+if [ "$1" = --version ]; then echo "frpc version 0.72.1"; exit 0; fi
 exit 0
 EOF
   chmod 0755 "$tree/usr/local/bin/frpc"
@@ -93,7 +96,7 @@ EOF
   chmod 600 "$tree/etc/frp/client-identity.mac"
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.7.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 }
 
@@ -166,8 +169,8 @@ if ! "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/update.out" 2>"
   cat "$WORKDIR/update.out" "$WORKDIR/update.err" >&2
   fail "product update"
 fi
-grep -q 'frpc restarted  : YES' "$WORKDIR/update.out" || fail "missing client unit should restart relay"
-grep -q 'AI agent service : converged' "$WORKDIR/update.out" || fail "update converge line"
+grep -q 'Relay service restarted : YES' "$WORKDIR/update.out" || fail "missing client unit should restart relay"
+grep -q 'AI agent service : configured' "$WORKDIR/update.out" || fail "update converge line"
 [[ -f "$TREE/etc/systemd/system/drlink-ai-agent.service" ]] || fail "update did not install AI unit"
 [[ -f "$TREE/etc/systemd/system/drlink-client.service" ]] || fail "update did not install client unit"
 [[ -f "$TREE/etc/systemd/system/drlink-lifecycle.service" ]] || fail "update did not install lifecycle unit"
@@ -292,7 +295,7 @@ write_current() {
   local tree="$1"
   cat >"$tree/etc/drlink/version" <<EOF
 PROJECT_VERSION=${CURRENT}
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 BUNDLE_SHA256=${BUNDLE}
 EOF
 }
@@ -318,7 +321,7 @@ grep -qx 'restart drlink-ai-agent' "$LOG" || fail "same-version restart"
 cmp -s "$ROOT/client/drlink-client.service" "$SAME/etc/systemd/system/drlink-client.service" \
   || fail "same-version refresh did not install client unit"
 grep -qx 'restart drlink-client' "$LOG" || fail "same-version client restart"
-grep -q 'frpc restarted  : YES' "$WORKDIR/same-missing.out" || fail "missing client unit should restart relay"
+grep -q 'Relay service restarted : YES' "$WORKDIR/same-missing.out" || fail "missing client unit should restart relay"
 [[ "$(file_sha "$SAME/etc/frp/client-identity.key")" == "$KEY_BEFORE" ]] || fail "same-version rotated identity"
 [[ "$(file_sha "$SAME/etc/frp/client-state.json")" == "$STATE_BEFORE" ]] || fail "same-version changed client state"
 : >"$LOG"
@@ -379,7 +382,7 @@ if ! "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/keep-client.out
   cat "$WORKDIR/keep-client.out" "$WORKDIR/keep-client.err" >&2
   fail "current-unit product update"
 fi
-grep -q 'frpc restarted  : NO' "$WORKDIR/keep-client.out" || fail "current client unit was restarted"
+grep -q 'Relay service restarted : NO' "$WORKDIR/keep-client.out" || fail "current client unit was restarted"
 grep -qx 'restart drlink-ai-agent' "$LOG" || fail "AI worker was not restarted"
 if grep -qx 'restart drlink-client' "$LOG"; then fail "current client unit was restarted"; fi
 if grep -qx 'enable drlink-client' "$LOG"; then fail "current client unit was re-enabled"; fi
@@ -399,7 +402,7 @@ if ! "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/stale-client.ou
 fi
 cmp -s "$ROOT/client/drlink-client.service" "$STALE_CLIENT/etc/systemd/system/drlink-client.service" \
   || fail "stale client unit was not replaced"
-grep -q 'frpc restarted  : YES' "$WORKDIR/stale-client.out" || fail "stale client unit should restart relay"
+grep -q 'Relay service restarted : YES' "$WORKDIR/stale-client.out" || fail "stale client unit should restart relay"
 grep -qx 'restart drlink-client' "$LOG" || fail "stale client unit restart"
 : >"$LOG"
 if ! "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/stale-client-again.out" 2>"$WORKDIR/stale-client-again.err"; then
@@ -497,8 +500,8 @@ if ! "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/drift-repair.ou
   cat "$WORKDIR/drift-repair.out" "$WORKDIR/drift-repair.err" >&2
   fail "repair stopped AI worker"
 fi
-grep -q 'AI agent service : converged' "$WORKDIR/drift-repair.out" || fail "repair did not converge AI worker"
-grep -q 'frpc restarted  : NO' "$WORKDIR/drift-repair.out" || fail "service repair restarted frpc"
+grep -q 'AI agent service : configured' "$WORKDIR/drift-repair.out" || fail "repair did not converge AI worker"
+grep -q 'Relay service restarted : NO' "$WORKDIR/drift-repair.out" || fail "service repair restarted frpc"
 grep -qx 'daemon-reload' "$LOG" || fail "service repair skipped daemon-reload"
 grep -qx 'enable drlink-ai-agent' "$LOG" || fail "service repair did not enable AI worker"
 grep -qx 'restart drlink-ai-agent' "$LOG" || fail "service repair did not restart AI worker"

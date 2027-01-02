@@ -33,10 +33,10 @@ class PublicFQDNTrustTests(unittest.TestCase):
                  mock.patch.object(CLI,"fingerprint_from_cert",return_value="a"*64), \
                  mock.patch.object(CLI,"preflight_installer_url") as downstream, \
                  mock.patch("urllib.request.build_opener",return_value=opener) as factory, \
-                 mock.patch("ssl._create_unverified_context") as entry:
+                 mock.patch.object(CLI,"entry_context",return_value=mock.sentinel.context) as entry:
                 result=CLI.validate_zero_touch_prerequisites(cfg,"linux",
                     "https://"+authority+"/fixture/bootstrap-client.sh","a"*64)
-            entry.assert_called_once_with()
+            entry.assert_called_once_with(authority,ca)
             self.assertTrue(any(type(arg).__name__=="NoRedirect" for arg in factory.call_args.args))
             opener.open.assert_called_once_with("https://"+authority+"/ZT000000",timeout=5)
             self.assertTrue(downstream.call_args.kwargs["strict_https"])

@@ -20,7 +20,7 @@ pass "VERSION_FILE"
 "$ROOT/scripts/check-version-consistency.sh" || fail "version consistency"
 pass "VERSION_CONSISTENCY"
 
-grep -qF "**v${FRP_VERSION}**" README.md || fail "README FRP version"
+grep -qF "**v${FRP_VERSION}**" README.md || fail "README Relay Engine (FRP) version"
 if grep -nE 'Current project version: \*\*1\.(7|8|9)\.' README.md; then
   fail "README still shows a pre-2.0 current version"
 fi
@@ -94,10 +94,9 @@ grep -q 'no default username' README.md || fail "README missing no-default-usern
 grep -qF 'does **not**:' README.md || fail "README missing zero-touch negatives"
 pass "ZERO_TOUCH_DOCS"
 
-for cmd in frpctl frp-create-client frp-client frp-client-info frp-clients \
-  frp-client-set frp-release-service frp-release-client frp-revoke-client frp-update \
+for cmd in frpctl frp-create-client frp-client frp-update \
   frp-upstream frp-project-update frp-backup frp-restore frp-enrollments \
-  frp-enroll-bulk frp-enrollment-revoke frp-server-status frp-server-set frp-set-client-installer-url; do
+  frp-enroll-bulk frp-enrollment-revoke frp-server-set; do
   [[ -e "$ROOT/tools/$cmd" ]] || fail "documented command missing: $cmd"
 done
 pass "DOCUMENTED_COMMANDS_EXIST"
@@ -145,7 +144,7 @@ if grep -nE 'curl(\.exe)? -k' README.md docs/SECURITY.md docs/RELEASE_CHECKLIST.
 fi
 pass "NO_CURL_K_PRODUCTION_FLOW"
 
-if grep -nE 'allocator public URL must be HTTPS|plain HTTP is not supported' "$ROOT/install-server.sh" >/dev/null; then
+if grep -nE 'enrollment URL must be HTTPS|plain HTTP is not supported' "$ROOT/install-server.sh" >/dev/null; then
   :
 else
   fail "installer missing HTTP allocator rejection"
@@ -282,7 +281,7 @@ half_close_docs=(
   docs/RELEASE_CHECKLIST.md
 )
 for half_close_doc in "${half_close_docs[@]}"; do
-  grep -q 'CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0' "$half_close_doc" \
+  grep -q 'CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1' "$half_close_doc" \
     || fail "Custom TCP half-close limitation missing from $half_close_doc"
 done
 grep -q 'CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE' docs/FULL_USER_E2E_SCENARIOS.md \

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, parse_v24_bundle, prepare_v24_plan
@@ -65,10 +66,11 @@ class V24MasterScenarios(unittest.TestCase):
         self.assertEqual(self.plane.current_revision(), revision)
         self.assertEqual(v24.get_access_policy(self.plane, "remote")["enforcement"], "disabled")
 
-    def test_A_first_run_no_policy_allow(self):
+    def test_A_first_run_no_policy_denies(self):
         pol = v24.get_access_policy(self.plane, "remote")
         self.assertIsNone(pol["mode"])
-        self.assertEqual(v24.effective_policy_result(None, "enabled", False), "ALLOW")
+        self.assertEqual(v24.effective_policy_result(None, "enabled", False), "DENY")
+        self.assertEqual(v24.effective_policy_result(None, "bypassed", False), "ALLOW")
         out = self.plane.format_status()
         self.assertIn("Role: DRLink Server", out)
         self.assertIn("No access policies are currently configured", out)
@@ -247,6 +249,7 @@ class V24MasterScenarios(unittest.TestCase):
             service="ssh",
             enabled=True,
             oneshot=True,
+            confirm=True,
         )
         v24.unset_access_rule(self.plane, "remote", "block-partner-ssh")
         pol = v24.get_access_policy(self.plane, "remote")
@@ -266,7 +269,7 @@ class V24MasterScenarios(unittest.TestCase):
         v24.set_policy_enforcement(self.plane, "remote", False, confirm=True)
         pol = v24.get_access_policy(self.plane, "remote")
         self.assertEqual(pol["enforcement"], "disabled")
-        self.assertEqual(v24.effective_policy_result(pol["mode"], pol["enforcement"], True), "ALLOW")
+        self.assertEqual(v24.effective_policy_result(pol["mode"], pol["enforcement"], False), "DENY")
         v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
         v24.reset_access_policy(self.plane, "remote", confirm=True)
         self.assertIsNone(v24.get_access_policy(self.plane, "remote")["mode"])

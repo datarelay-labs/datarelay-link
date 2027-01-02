@@ -131,6 +131,60 @@ class BoundedServerSlotRelease(unittest.TestCase):
             time.sleep(0.02)
         return False
 
+    def test_deferred_reservation_failure_releases_parked_slot(self):
+        server = _Server()
+        server.max_parked = 1
+        queue = mock.Mock()
+        queue.take.return_value = 0
+        queue.reserve.side_effect = [RuntimeError("injected native reserve failure"), 17]
+        owner = BOUNDED.DeferredRequests(server, queue)
+        self.addCleanup(owner.close)
+        task = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "reserve failure"):
+            owner.reserve(task)
+        self.assertEqual(server._parked, 0)
+        self.assertEqual(owner.reserve(task), 17)
+        self.assertEqual(server._parked, 1)
+        owner.cancel(17)
+        self.assertEqual(server._parked, 0)
+        task.close.assert_called_once()
+
+    def test_deferred_arm_failure_closes_owned_request_and_releases_slot(self):
+        server = _Server()
+        server.max_parked = 1
+        queue = mock.Mock()
+        queue.take.return_value = 0
+        queue.reserve.return_value = 17
+        queue.arm.side_effect = RuntimeError("injected native arm failure")
+        owner = BOUNDED.DeferredRequests(server, queue)
+        self.addCleanup(owner.close)
+        task = mock.Mock()
+        self.assertEqual(owner.reserve(task), 17)
+        with self.assertLogs("frp_bounded_server", level="WARNING") as logs:
+            owner.arm(17)
+        self.assertIn("deferred request arm failed", " ".join(logs.output))
+        self.assertEqual(server._parked, 0)
+        task.close.assert_called_once()
+        self.assertEqual(owner._tasks, {})
+        queue.remove.assert_called_once_with(17)
+
+    def test_deferred_remove_failure_still_closes_request_and_releases_parked_slot(self):
+        server = _Server()
+        queue = mock.Mock()
+        queue.take.return_value = 0
+        queue.reserve.return_value = 17
+        queue.remove.side_effect = RuntimeError("injected native remove failure")
+        owner = BOUNDED.DeferredRequests(server, queue)
+        self.addCleanup(owner.close)
+        task = mock.Mock()
+        self.assertEqual(owner.reserve(task), 17)
+        with self.assertLogs("frp_bounded_server", level="WARNING") as logs:
+            owner.cancel(17)
+        self.assertIn("deferred request removal failed", " ".join(logs.output))
+        self.assertEqual(server._parked, 0)
+        task.close.assert_called_once()
+        self.assertEqual(owner._tasks, {})
+
     def test_request_is_closed_when_idle_timeout_cannot_be_enforced(self):
         server = _Server()
 
@@ -260,6 +314,92 @@ class BoundedServerSlotRelease(unittest.TestCase):
             )
 
 
+class NativeIngressTests(unittest.TestCase):
+    def test_reusable_pool_bounds_admission_and_retires_idle_worker(self):
+        pool = BOUNDED.IngressWorkers(1, idle_seconds=.1)
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+        def run():
+            seen.append(threading.get_ident())
+            entered.set()
+            release.wait(2)
+        try:
+            self.assertTrue(pool.submit(run))
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(pool.submit(lambda: self.fail("unadmitted work")))
+            release.set()
+            with pool._cond:
+                self.assertTrue(pool._cond.wait_for(lambda:pool._admitted==0,timeout=1))
+            entered.clear()
+            self.assertTrue(pool.submit(run))
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(seen[0],seen[1])
+            deadline=time.monotonic()+2
+            while pool._count and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertEqual(pool._count,0)
+        finally:
+            release.set()
+            pool.close()
+        self.assertFalse(pool.submit(run))
+
+    def test_closed_pool_is_not_drained_until_admitted_work_finishes(self):
+        pool=BOUNDED.IngressWorkers(1)
+        entered,release=threading.Event(),threading.Event()
+        def work():
+            entered.set()
+            release.wait(2)
+        try:
+            self.assertTrue(pool.submit(work))
+            self.assertTrue(entered.wait(1))
+            pool.close()
+            self.assertFalse(pool.drained())
+            self.assertFalse(pool.submit(lambda:None))
+        finally:
+            release.set()
+            pool.close()
+        deadline=time.monotonic()+2
+        while not pool.drained() and time.monotonic()<deadline:
+            time.sleep(.01)
+        self.assertTrue(pool.drained())
+
+    def test_pool_start_failure_releases_reservation(self):
+        pool=BOUNDED.IngressWorkers(1)
+        try:
+            with mock.patch.object(BOUNDED.threading,"Thread",side_effect=RuntimeError("fixture limit")):
+                self.assertFalse(pool.submit(lambda:None))
+            self.assertEqual(pool._admitted,0)
+            self.assertEqual(pool._count,0)
+            done=threading.Event()
+            self.assertTrue(pool.submit(done.set))
+            self.assertTrue(done.wait(1))
+        finally:
+            pool.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),"Linux accept4")
+    def test_native_accept_owns_one_descriptor_and_never_blocks_without_peer(self):
+        from drlink_mcp_runtime import open_native_listener_accept
+        native=open_native_listener_accept()
+        if native is None:
+            self.skipTest("new native listener ABI unavailable")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.listen(1)
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                native.accept(listener)
+            with socket.create_connection(listener.getsockname(),timeout=1) as client:
+                accepted,peer=native.accept(listener)
+                with accepted:
+                    self.assertEqual(peer,client.getsockname())
+                    self.assertFalse(accepted.get_inheritable())
+                    accepted.settimeout(1)
+                    client.sendall(b"fixture")
+                    self.assertEqual(accepted.recv(7),b"fixture")
+            with self.assertRaises(BlockingIOError):
+                native.accept(listener)
+
+
 class _StubCache:
     cfg: dict = {}
 
@@ -274,6 +414,7 @@ class GatewaySlotRelease(unittest.TestCase):
         gw = type("_Gw", (), {})()
         gw.max_concurrent = MAX_CONCURRENT
         gw.cache = _StubCache()
+        gw.native_broker = None
         self.server = GW.ThreadedTCPServer(("127.0.0.1", 0), gw)
         self.pairs: list = []
 

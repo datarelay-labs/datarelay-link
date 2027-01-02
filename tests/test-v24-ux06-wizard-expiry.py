@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UX-06: the existing Access Rule Wizards show Rule expiry without adding a prompt."""
+"""UX-06: the existing Access Rule Wizards show Rule expiry and ask for it once."""
 from __future__ import annotations
 
 import os
@@ -84,20 +84,20 @@ class WizardExpiryReview(unittest.TestCase):
         self.assertIn("already admitted", text)
         self.assertIn("expires 24h", text)  # the existing one-shot grammar, not a new command
 
-    def test_edit_asks_the_optional_expires_field_only_for_a_rule_that_has_an_expiry(self):
-        # Enter keeps the stored expiry; a rule without one is not asked (create stays unchanged).
-        self.assertEqual(self._review("temp").get("expires_asked"), 1)
-        self.assertIsNone(self._review("perm").get("expires_asked"))
+    def test_every_rule_is_asked_for_its_expiry_once(self):
+        # Owner decision 2027-01-02: a Rule is never permanent without a word, new or changed.
+        for name in ("temp", "perm", "brand-new"):
+            self.assertEqual(self._review(name).get("expires_asked"), 1, name)
 
     def test_review_shows_permanent_for_a_rule_without_expiry(self):
         text = "\n".join(self._review("perm")["lines"])
         self.assertIn("Expires     : permanent", text)
 
-    def test_new_rule_review_says_permanent_by_default(self):
+    def test_new_rule_review_says_permanent_when_that_was_chosen(self):
         text = "\n".join(self._review("brand-new")["lines"])
         self.assertIn("Expires     : permanent", text)
 
-    def test_wizard_adds_no_prompt_for_expiry(self):
+    def test_wizard_asks_nothing_else_for_expiry(self):
         # source, destination, service, enabled = 4 prompts on the common path (mode already set).
         self.assertEqual(self._review("perm")["prompts"], 4)
 

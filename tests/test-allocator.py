@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import importlib.util
+import importlib.machinery
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -352,7 +353,7 @@ def case_j_exhaustion():
         if 'no free ports' not in str(result.get('error', '')).lower():
             fail('CASE J generic message', result)
         # Detailed exception text must stay in the server log, not the API body.
-        if 'No available FRP service ports' in str(result.get('error', '')):
+        if 'No available Remote Service Ports' in str(result.get('error', '')):
             fail('CASE J leaked internal exception text', result)
         after = env.load_state()
         if after != before:
@@ -706,38 +707,17 @@ def case_fixed_tcp_pool_port_allowed():
         env.registry.write_text(json.dumps({
             'schema_version': 2,
             'reserved': [6200],
-            'clients': {
-                'aaaaaaaa11111111aaaaaaaa11111111': {
-                    'hostname': 'host-a',
-                    'services': {
-                        'fixed1': {
-                            'remote_port': 6200,
-                            'enabled': True,
-                            'local_ip': '127.0.0.1',
-                            'local_port': 443,
-                        },
-                    },
-                },
-            },
+            'clients': {'aaaaaaaa11111111aaaaaaaa11111111': {'hostname': 'host-a', 'services': {
+                'fixed1': {'remote_port': 6200, 'enabled': True, 'local_ip': '127.0.0.1', 'local_port': 443},
+            }}},
         }) + '\n')
         env.allocator.load_registry()
         pass_('legacy untagged Fixed TCP pool port 6200 allowed')
         env.registry.write_text(json.dumps({
-            'schema_version': 2,
-            'reserved': [6500],
-            'clients': {
-                'aaaaaaaa11111111aaaaaaaa11111111': {
-                    'hostname': 'host-a',
-                    'services': {
-                        'bad': {
-                            'remote_port': 6500,
-                            'enabled': True,
-                            'local_ip': '127.0.0.1',
-                            'local_port': 80,
-                        },
-                    },
-                },
-            },
+            'schema_version': 2, 'reserved': [6500],
+            'clients': {'aaaaaaaa11111111aaaaaaaa11111111': {'hostname': 'host-a', 'services': {
+                'bad': {'remote_port': 6500, 'enabled': True, 'local_ip': '127.0.0.1', 'local_port': 80},
+            }}},
         }) + '\n')
         try:
             env.allocator.load_registry()
@@ -748,6 +728,68 @@ def case_fixed_tcp_pool_port_allowed():
         pass_('port outside service and Fixed TCP pools rejected')
     finally:
         env.cleanup()
+
+
+def case_remote_service_replacement_releases_old_reservation():
+    env = Env(port_start=6000, port_end=47000)
+    try:
+        state = MOD.empty_registry()
+        state['reserved'] = [46000]
+        state['clients']['machine-a'] = {'hostname': 'host-a', 'services': {
+            'rs-http': {'name': 'http', 'remote_port': 46000, 'enabled': True, 'v24_remote_service': True},
+        }}
+        env.allocator.save_registry(state)
+        env.allocator.reserve_remote_service_endpoint(
+            'machine-a', 'http', 'normal', local_ip='127.0.0.1', local_port=8080,
+            preserve_port=6200)
+        assert env.load_state()['reserved'] == [6200], env.load_state()['reserved']
+        env.allocator.release_remote_service_endpoint('machine-a', 'http')
+        assert env.load_state()['reserved'] == []
+    finally:
+        env.cleanup()
+    pass_('remote service replacement and deletion release stale reservations')
+
+
+def case_config_change_between_read_and_apply_is_reloaded():
+    env = Env()
+    try:
+        cfg = MOD.load_json(env.cfg)
+        env.cfg.write_text(json.dumps(dict(cfg, public_hostname='first.example.test')) + '\n')
+        os.utime(env.cfg, ns=(time.time_ns(), time.time_ns() + 1000000000))
+        original_load = MOD.load_json
+        changed = [False]
+        def load_then_replace(path):
+            value = original_load(path)
+            if not changed[0]:
+                changed[0] = True
+                Path(path).write_text(json.dumps(dict(value, public_hostname='new.example.test')) + '\n')
+                os.utime(path, ns=(time.time_ns() + 2000000000, time.time_ns() + 2000000000))
+            return value
+        MOD.load_json = load_then_replace
+        try:
+            assert env.allocator.reload_cfg_if_changed() is True
+            assert env.allocator.cfg.get('public_hostname') != 'new.example.test'
+            assert env.allocator.reload_cfg_if_changed() is True
+            assert env.allocator.cfg['public_hostname'] == 'new.example.test'
+        finally:
+            MOD.load_json = original_load
+    finally:
+        env.cleanup()
+    pass_('config replacement during load remains pending for next reload')
+
+
+def case_standalone_port_parsers_keep_identical_behavior():
+    def load(name, path):
+        loader = importlib.machinery.SourceFileLoader(name, str(path))
+        spec = importlib.util.spec_from_loader(name, loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    migration = load('migration_port_parser_fixture', ROOT / 'server' / 'migrate_token.py')
+    bootstrap = load('create_client_port_parser_fixture', ROOT / 'tools' / 'frp-create-client')
+    for value in (None, True, False, '', '22', 22, 0, -1, 65536, 'bad', '22.5'):
+        assert migration.coerce_port(value) == bootstrap.coerce_port(value), value
+    pass_('standalone bootstrap and migration port parsers remain behaviorally aligned')
 
 
 def case_disabled_fixed_reservation_uses_its_own_pool():
@@ -781,6 +823,16 @@ def case_disabled_fixed_reservation_uses_its_own_pool():
         if replacement['remote_port'] != port:
             fail('Fixed freed capacity not reused', replacement)
         before = env.load_state()
+        try:
+            allocator.reserve_remote_service_endpoint(
+                'machine-a', 'exact-restore-conflict', 'fixed-tcp', local_port=1521,
+                preserve_port=port, require_exact_port=True,
+            )
+            fail('exact restoration substituted another port')
+        except MOD.RegistrySchemaError:
+            pass
+        if env.load_state() != before:
+            fail('failed exact restoration changed registry')
         try:
             allocator.reserve_remote_service_endpoint(
                 'machine-a', 'normal-overflow', 'normal', enabled=False,
@@ -930,6 +982,12 @@ def case_http_routes_health_ca_and_unknown_paths():
         def reload_cfg_if_changed(self):
             return None
 
+        def authenticate_mgmt_read(self, headers, body=b''):
+            return 'machine-a', None
+
+        def get_profile_payload(self, selector):
+            raise KeyError('service profiles retired; use published-service / service-preset')
+
         def load_registry(self):
             if self.registry_error is not None:
                 raise self.registry_error
@@ -968,6 +1026,8 @@ def case_http_routes_health_ca_and_unknown_paths():
             ca.unlink()
             status, raw = call('GET', '/ca.crt')
             assert status == 500 and 'CA certificate' in json.loads(raw)['error'], (status, raw)
+            status, raw = call('GET', '/v1/profiles/retired')
+            assert status == 404 and 'retired' in json.loads(raw)['error'], (status, raw)
             status, raw = call('DELETE', '/no-such-route')
             assert status == 404 and json.loads(raw) == {'error': 'not found'}, (status, raw)
             status, raw = call('POST', '/no-such-route', b'{}')
@@ -1004,6 +1064,9 @@ def main():
     case_unreadable_host_version_fallback()
     case_disabled_fixed_reservation_uses_its_own_pool()
     case_bootstrap_remote_service_adopts_existing_port()
+    case_remote_service_replacement_releases_old_reservation()
+    case_config_change_between_read_and_apply_is_reloaded()
+    case_standalone_port_parsers_keep_identical_behavior()
     case_recovery_enrollment_preserves_promoted_endpoint()
     case_legacy_authority_replaces_stale_disabled_projection()
     case_http_routes_health_ca_and_unknown_paths()

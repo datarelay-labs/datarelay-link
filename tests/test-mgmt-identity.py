@@ -209,7 +209,7 @@ def main():
         if code != 200:
             fail('signed add service', result)
         if 'token_ciphertext' in result:
-            fail('signed response included FRP token material')
+            fail('signed response included Link Control token material')
         received = result.pop('response_hmac')
         expected = MGMT.hmac_hex(expected_mac, MOD.canonical_json(result))
         if not hmac.compare_digest(received, expected):
@@ -220,7 +220,7 @@ def main():
             fail('signed add moved ssh port')
         grafana_port = ports['grafana']
         pass_('signed mutation accepted')
-        pass_('FRP token not in management response')
+        pass_('Link Control token not in management response')
 
         (code, result), _, _ = env.enroll_signed(body)
         if code != 200:
@@ -324,16 +324,28 @@ def main():
 
         # Finding N: nonce persist failure after registry mutation must roll back
         # authority changes and leave the signed request replayable once.
+        # The request must differ from what is stored, or "nothing changed" is always true.
+        def sqlite_services():
+            plane = MOD.RP.open_plane(env.allocator.cfg)
+            try:
+                return sorted((row['name'], row['target_port']) for row in plane.conn.execute(
+                    "SELECT name, target_port FROM published_services WHERE client_id=? AND released=0",
+                    ('machine-id-p23',)))
+            finally:
+                plane.close()
+
         edit_body = env.body(include_pub=False, services=[{
             'id': 'ssh', 'name': 'SSH', 'protocol': 'tcp',
-            'local_ip': '127.0.0.1', 'local_port': 2222, 'preset': 'ssh',
+            'local_ip': '127.0.0.1', 'local_port': 2244, 'preset': 'ssh',
         }, {
             'id': 'grafana', 'name': 'Grafana', 'protocol': 'tcp',
             'local_ip': '127.0.0.1', 'local_port': 3000, 'preset': 'custom',
         }])
         headers, ts, nonce, signature = env.signed_headers(edit_body)
         before = env.registry.read_bytes()
-        before_client = env.load_client()
+        before_sqlite = sqlite_services()
+        if ('ssh', 2222) not in before_sqlite:
+            fail('SQLite publication before the failures', before_sqlite)
 
         def boom_nonce(path):
             if 'mgmt-nonces.json' in str(path):
@@ -349,15 +361,18 @@ def main():
             fail('nonce persist-fail status', result)
         if env.registry.read_bytes() != before:
             fail('nonce persist-fail left mutated registry')
-        after_client = env.load_client()
-        if after_client['services']['ssh']['local_port'] != before_client['services']['ssh']['local_port']:
+        if env.load_client()['services']['ssh']['local_port'] != 2222:
             fail('nonce persist-fail changed ssh local_port')
+        if sqlite_services() != before_sqlite:
+            fail('nonce persist-fail left SQLite changed', sqlite_services())
         # Same signed request must still apply exactly once after recovery.
         code, result = env.allocator.enroll('', str(ts), '', edit_body, headers=headers)
         if code != 200:
             fail('same nonce after nonce persist-fail', result)
-        if env.load_client()['services']['ssh']['local_port'] != 2222:
+        if env.load_client()['services']['ssh']['local_port'] != 2244:
             fail('retry after nonce persist-fail did not apply')
+        if ('ssh', 2244) not in sqlite_services():
+            fail('retry after nonce persist-fail did not reach SQLite', sqlite_services())
         # Replay of the same signed request must now be rejected.
         code, result = env.allocator.enroll('', str(ts), '', edit_body, headers=headers)
         if code != 403 or 'replay' not in str(result.get('error', '')).lower():
@@ -367,16 +382,26 @@ def main():
         # Failed SQLite projection must not produce a signed success or leave
         # the allocator inventory advanced. The DB sync has its own transaction.
         before = env.registry.read_bytes()
+        before_sqlite = sqlite_services()
+        refused = json.loads(edit_body)
+        refused['services'][0]['local_port'] = 2255
+        refused['services'].append({
+            'id': 'extra', 'name': 'Extra', 'protocol': 'tcp',
+            'local_ip': '127.0.0.1', 'local_port': 8088, 'preset': 'custom',
+        })
+        refused = json.dumps(refused, separators=(',', ':')).encode()
         original_sync = MOD.RP.sync_enrolled_client
         def fail_sync(*args, **kwargs):
             raise RuntimeError('injected SQLite publication failure')
         MOD.RP.sync_enrolled_client = fail_sync
         try:
-            (code, result), _, _ = env.enroll_signed(edit_body)
+            (code, result), _, _ = env.enroll_signed(refused)
         finally:
             MOD.RP.sync_enrolled_client = original_sync
         if code == 200 or env.registry.read_bytes() != before:
             fail('SQLite projection failure reported success or changed registry', result)
+        if sqlite_services() != before_sqlite:
+            fail('SQLite projection failure changed SQLite', sqlite_services())
         pass_('SQLITE_SYNC_FAILURE_NOT_ACKNOWLEDGED')
 
         # Obtain a real signed receipt of the committed inventory, then

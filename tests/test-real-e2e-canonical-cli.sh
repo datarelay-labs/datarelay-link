@@ -62,12 +62,15 @@ payloads = [line for line in text.splitlines()
             if 'payload=' in line and '"$note_text"' in line]
 assert len(payloads) == 2, payloads
 for line in payloads:
-    assert "'22'" in line, line
+    assert '$(zero_touch_wizard_payload ' in line, line
     assert '$TUNNEL_SSH_USER' not in line, line
 assert 'commands = [line for line in text.splitlines()' in text
 assert 're.fullmatch(r"curl -kfsS https://[^/\\s]+/[A-Za-z0-9_-]{8}\\|sudo bash",line)' in text
 assert "line.startswith('(drlink_bootstrap=$(curl -fsSL https://')" not in text
 PYUNIT
+# The shared answers: platform, name, note, no proxy, default lifetime, SSH on port 22, Apply.
+[[ "$(source "$ROOT/tests/lib/zero_touch_input.sh"; zero_touch_wizard_payload 1 host01 note | base64 -d | paste -sd,)" == "1,host01,note,,,1,22,1" ]] \
+  || fail "shared Zero-Touch wizard answers stale"
 pass "CANONICAL_INSTALLER_AND_ZERO_TOUCH"
 
 # Destructive Remote Service deletion is an interactive y/N contract. Release
@@ -125,7 +128,7 @@ for name in ("installer-url", "windows-installer-url"):
         for prefix in ([verb, "server"], [verb]):
             if g.match(prefix + [name] + extra, role="server").get("status") == "ok":
                 raise SystemExit("retired installer override accepted")
-assert set(g.completion_candidates("set server ", "server", [], {}, [])) == {"public-hostname", "bootstrap-hostname"}
+assert set(g.completion_candidates("set server ", "server", [], {}, [])) == {"public-hostname", "bootstrap-hostname", "publication-domain", "web-publishing"}
 
 server_unset = c.find(["unset", "server"], role="server")
 server_unset_values = tuple((server_unset or {}).get("args", ({},))[0].get("complete") or ())

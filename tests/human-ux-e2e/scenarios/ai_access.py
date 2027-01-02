@@ -2,7 +2,7 @@
 """AI Access Human UX scenarios HUX-AI-001..006."""
 from __future__ import annotations
 
-from framework.assertions import expect_contains, expect_true
+from framework.assertions import expect_contains, expect_effective_result, expect_true
 from framework.scenario_api import ScenarioEnv, scenario
 from framework.session import CliSession
 from framework.types import ExecutionContext, InteractionMode, Layer
@@ -82,8 +82,6 @@ def hux_ai_003(env: ScenarioEnv) -> None:
         "set",
         "ai-access",
         "allow-exec",
-        "mode",
-        "whitelist",
         "source",
         "automation-bot",
         "destination",
@@ -130,7 +128,7 @@ def hux_ai_004(env: ScenarioEnv) -> None:
         "command-exec",
     )
     expect_true(r.rc == 0, "AI Access test failed", evidence=r.combined)
-    expect_contains(r.combined.lower(), "allow")
+    expect_effective_result(r.combined, "ALLOW")
 
 
 @scenario(

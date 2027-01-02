@@ -39,7 +39,7 @@ def write_server_tree(tree: Path) -> None:
         json.dumps({"schema_version": 2, "clients": {}}) + "\n", encoding="utf-8"
     )
     (tree / "etc/drlink/version").write_text(
-        "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\n", encoding="utf-8"
+        "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\n", encoding="utf-8"
     )
 
 

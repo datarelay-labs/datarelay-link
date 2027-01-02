@@ -112,21 +112,60 @@ if [[ -z "$AMD" || -z "$ARM" ]]; then
   exit 2
 fi
 
-python3 - "$ROOT" "$VERSION" "$AMD" "$ARM" <<'PY'
+DARWIN="${FRP_NEW_SHA256_DARWIN_ARM64:-}"
+WINDOWS="${FRP_NEW_SHA256_WINDOWS_AMD64:-}"
+if [[ ! "$DARWIN" =~ ^[0-9a-f]{64}$ || ! "$WINDOWS" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "ERROR: the compatibility report covers Linux only. Set FRP_NEW_SHA256_DARWIN_ARM64 and" >&2
+  echo "FRP_NEW_SHA256_WINDOWS_AMD64 to the digests of the macOS archive of FRP $VERSION and of the archive that scripts/build-frp-windows-client-archive.py makes as well." >&2
+  exit 2
+fi
+
+python3 - "$ROOT" "$VERSION" "$AMD" "$ARM" "$DARWIN" "$WINDOWS" <<'PY'
 from pathlib import Path
-import re, sys
-root, version, amd, arm = sys.argv[1:]
+import os, re, sys, tempfile
+root, version, amd, arm, darwin, windows = sys.argv[1:]
 ver = Path(root) / "VERSION"
-text = ver.read_text()
-text = re.sub(r"^FRP_VERSION=.*$", f"FRP_VERSION={version}", text, flags=re.M)
-ver.write_text(text)
 common = Path(root) / "lib" / "frp-common.sh"
-ct = common.read_text()
-ct = re.sub(r'FRP_VERSION="\$\{FRP_VERSION:-[^}]+\}"', f'FRP_VERSION="${{FRP_VERSION:-{version}}}"', ct, count=1)
-ct = re.sub(r'FRP_SHA256_AMD64="\$\{FRP_SHA256_AMD64:-[^}]+\}"', f'FRP_SHA256_AMD64="${{FRP_SHA256_AMD64:-{amd}}}"', ct, count=1)
-ct = re.sub(r'FRP_SHA256_ARM64="\$\{FRP_SHA256_ARM64:-[^}]+\}"', f'FRP_SHA256_ARM64="${{FRP_SHA256_ARM64:-{arm}}}"', ct, count=1)
-common.write_text(ct)
-print(f"Updated VERSION and lib/frp-common.sh to FRP {version}")
+paths = Path(root) / "windows" / "lib" / "FrpPaths.ps1"
+vt, original_common, original_paths = ver.read_text(), common.read_text(), paths.read_bytes().decode("utf-8")
+old_version_match = re.search(r'FRP_VERSION="\$\{FRP_VERSION:-([^}]+)\}"', original_common)
+old_windows_match = re.search(r'FRP_SHA256_WINDOWS_AMD64:-([0-9a-f]{64})', original_common)
+if old_version_match is None or old_windows_match is None:
+    raise SystemExit("ERROR: lib/frp-common.sh is missing version or Windows digest")
+old, old_windows = old_version_match.group(1), old_windows_match.group(1)
+
+vt, version_count = re.subn(r"^FRP_VERSION=.*$", f"FRP_VERSION={version}", vt, flags=re.M)
+ct, version_count_common = re.subn(
+    r'FRP_VERSION="\$\{FRP_VERSION:-[^}]+\}"',
+    f'FRP_VERSION="${{FRP_VERSION:-{version}}}"', original_common, count=1)
+for name, digest in (("AMD64", amd), ("ARM64", arm), ("DARWIN_ARM64", darwin), ("WINDOWS_AMD64", windows)):
+    ct, changed = re.subn(r'FRP_SHA256_%s:-[0-9a-f]{64}' % name,
+                          'FRP_SHA256_%s:-%s' % (name, digest), ct, count=1)
+    if changed != 1:
+        raise SystemExit("ERROR: lib/frp-common.sh names no %s digest" % name)
+if version_count != 1 or version_count_common != 1:
+    raise SystemExit("ERROR: version declaration must occur once in VERSION and lib/frp-common.sh")
+if original_paths.count("'%s'" % old) != 1 or original_paths.count("'%s'" % old_windows) != 1:
+    raise SystemExit("ERROR: windows/lib/FrpPaths.ps1 does not name FRP %s and its digest once" % old)
+pt = original_paths.replace("'%s'" % old, "'%s'" % version).replace("'%s'" % old_windows, "'%s'" % windows)
+
+def replace(path, data):
+    fd, name = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(name, path.stat().st_mode & 0o777)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+replace(ver, vt.encode())
+replace(common, ct.encode())
+replace(paths, pt.encode())
+print(f"Updated VERSION, lib/frp-common.sh and windows/lib/FrpPaths.ps1 to FRP {version}")
 print("Now run tests, ./scripts/build-bundles.sh, ./scripts/update-sha256sums.sh")
 print("Do not tag until OCI acceptance.")
 PY

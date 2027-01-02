@@ -115,7 +115,7 @@ if ! frp_wait_allocator_ready 6099 >"$WORKDIR/delayed.out" 2>"$WORKDIR/delayed.e
 fi
 [[ "$CURL_CALLS" -ge 4 ]] || fail "delayed ready retry count"
 [[ "$SLEEP_COUNT" -ge 3 ]] || fail "delayed ready should retry"
-grep -q 'Waiting for FRP allocator HTTPS listener' "$WORKDIR/delayed.out" || fail "delayed ready wait message"
+grep -q 'Waiting for the HTTPS service of the Link Server' "$WORKDIR/delayed.out" || fail "delayed ready wait message"
 pass "SERVER_ALLOCATOR_DELAYED_READY"
 
 # --- Healthz never succeeds: bounded timeout, non-zero exit.
@@ -128,7 +128,7 @@ frp_wait_allocator_ready 6099 >"$WORKDIR/timeout.out" 2>"$WORKDIR/timeout.err"
 timeout_rc=$?
 set -e
 [[ "$timeout_rc" -ne 0 ]] || fail "timeout should fail"
-grep -q 'ERROR: FRP allocator did not become ready within 2 seconds' "$WORKDIR/timeout.err" || fail "timeout error text"
+grep -q 'ERROR: the HTTPS service of the Link Server did not become ready within 2 seconds' "$WORKDIR/timeout.err" || fail "timeout error text"
 [[ "$SLEEP_COUNT" -ge 1 ]] || fail "timeout should have retried"
 [[ "$CURL_CALLS" -ge 2 ]] || fail "timeout should have curled more than once"
 pass "SERVER_ALLOCATOR_TIMEOUT"
@@ -174,7 +174,7 @@ if grep -nE '^[[:space:]]*sleep[[:space:]]+2[[:space:]]*$' "$ROOT/install-server
   fail "install-server.sh still has a fixed sleep 2"
 fi
 grep -q 'frp_wait_allocator_ready' "$ROOT/install-server.sh" || fail "missing wait helper"
-grep -q 'frp_wait_unit_active drlink-server' "$ROOT/install-server.sh" || fail "missing frps active wait"
+grep -q 'frp_wait_unit_steady drlink-server' "$ROOT/install-server.sh" || fail "missing frps active wait"
 pass "NO_FIXED_TWO_SECOND_ASSUMPTION"
 
 echo

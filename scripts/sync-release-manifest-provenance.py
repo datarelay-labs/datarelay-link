@@ -41,11 +41,6 @@ def main() -> int:
         action="store_true",
         help="Validate current provenance without rewriting the manifest",
     )
-    parser.add_argument(
-        "--allow-dirty-head-mismatch",
-        action="store_true",
-        help="With --check, report mismatch as warning-only (not used by CI)",
-    )
     args = parser.parse_args()
 
     version = read_version_file(ROOT / "VERSION")

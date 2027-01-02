@@ -1,44 +1,9 @@
-# GitHub upload
+# Repository and Agent installation
 
-This project is published at https://github.com/datarelay-labs/datarelay-link.
+This repository is already published at https://github.com/datarelay-labs/datarelay-link. Do not initialize a second repository or push directly to `main`; use the repository's normal reviewed branch and pull request workflow.
 
-Do not commit runtime secrets (`server_token`, enrollment files, `frpc.toml`, `registry.json`, or `access-info.txt`).
+Never commit runtime secrets such as `server_token`, enrollment files, `frpc.toml`, `registry.json`, or `access-info.txt`.
 
-From the project directory:
+For current Server installation and exact-source selection, follow [Installation](docs/INSTALLATION.md) and [Upgrade](docs/UPGRADE.md). Do not use mutable `main` or an unverified package.
 
-```bash
-git init
-git branch -M main
-git add .
-git commit -m "feat: initial Data Relay Link publish"
-git remote add origin https://github.com/datarelay-labs/datarelay-link.git
-git push -u origin main
-```
-
-Then configure the installed server so Zero-Touch enrollment prints the correct client installer command.
-
-The published prior stable is immutable tag `v2.3.0`. `v2.2.1` is an older published release. `v2.3.1` was not manufactured. There is no stable `v2.4.0` tag yet. Until that tag exists, candidate installs use an exact 40-character commit SHA. A future tag URL such as `v2.4.0/dist/bootstrap-server.sh` would 404 until the tag is created. Do not install from mutable `main`.
-
-The prior stable `v2.3.0` uses its historical CLI contract; use the documentation shipped with that immutable tag when operating a v2.3.0 installation.
-
-Agent installers are selected automatically from the installed Server’s qualified artifacts.
-
-Server one-liner for the documented stable baseline:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/datarelay-labs/datarelay-link/v2.3.0/dist/bootstrap-server.sh | sudo bash
-```
-
-Candidate server install:
-
-```bash
-REF='<40-char-sha>'
-curl -fL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/datarelay-labs/datarelay-link/$REF/dist/bootstrap-server-online.sh" | sudo bash -s -- "$REF"
-```
-
-Client one-liner after the server prints an enrollment (replace the allocator URL with the value from your runtime config, and use the same immutable ref as the server install):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/datarelay-labs/datarelay-link/<40-char-sha>/dist/bootstrap-client.sh \
-| sudo env DRLINK_ALLOCATOR_URL='https://203.0.113.10:6099/enroll' DRLINK_ALLOCATOR_CA_SHA256='<sha256>' bash
-```
+For Agent enrollment, use the installed Server's `set enrollment zero-touch` flow. The Server issues a platform-specific command bound to its current artifact and trust material. Agent downloads, verification, installation and enrollment continue through that Server; do not fetch `bootstrap-client.sh` directly from raw GitHub.

@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
 CONFIG = Path(ROOT + '/etc/drlink/config.json')
+SELECTABLE = {'active': ('pending', 'bound'), 'terminal': ('expired', 'completed', 'revoked')}
 
 
 def remap(path):
@@ -138,6 +139,20 @@ def collect_rows(enrollments_dir, bootstrap_dir, now):
     return rows
 
 
+def storage():
+    """The configuration and its two stores; ValueError or OSError when it does not name them."""
+    cfg = json.loads(CONFIG.read_text(encoding='utf-8'))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('enrollments_dir'), str) or not cfg['enrollments_dir'].strip():
+        raise ValueError("missing enrollment storage configuration")
+    enrollments = remap(cfg['enrollments_dir'])
+    bootstrap = remap(cfg.get('bootstrap_dir') or str(Path(cfg['enrollments_dir']).parent / 'bootstrap'))
+    return cfg, enrollments, bootstrap
+
+
+def stored_rows():
+    return collect_rows(*storage()[1:], int(time.time()))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description='List issued enrollment credentials (never displays secrets)'
@@ -147,18 +162,23 @@ def main(argv=None):
         '--state-only', action='store_true',
         help='print only the normalized state for one enrollment ID',
     )
+    parser.add_argument(
+        '--select', choices=sorted(SELECTABLE),
+        help='print ID and description, tab separated, of the enrollments that can be revoked (active) or deleted (terminal)',
+    )
     args = parser.parse_args(argv)
     if args.state_only and not args.id:
         parser.error('--state-only requires an enrollment ID')
     try:
-        cfg = json.loads(CONFIG.read_text(encoding='utf-8'))
-        if not isinstance(cfg, dict) or not isinstance(cfg.get('enrollments_dir'), str) or not cfg['enrollments_dir'].strip():
-            raise ValueError("missing enrollment storage configuration")
-        enrollments = remap(cfg['enrollments_dir'])
-        bootstrap = remap(cfg.get('bootstrap_dir') or str(Path(cfg['enrollments_dir']).parent / 'bootstrap'))
+        cfg, enrollments, bootstrap = storage()
     except (OSError, ValueError, TypeError):
         raise SystemExit("ERROR: Enrollment storage configuration is unavailable.\nRun: sudo drlink system diagnostics\nNo changes were applied.") from None
     rows = collect_rows(enrollments, bootstrap, int(time.time()))
+    if args.select:
+        for row in rows:
+            if row['state'] in SELECTABLE[args.select] and re.fullmatch(r'[0-9a-f]{16}', row['id']):
+                print('%s\t%s, %s, %s, expires %s' % (row['id'], row['label'], row['type'], row['state'], row['expires']))
+        return 0
     if args.id:
         target = str(args.id).strip().lower()
         row = next((item for item in rows if str(item.get('id') or '').lower() == target), None)
@@ -178,6 +198,11 @@ def main(argv=None):
         if row['type'] == 'zero-touch' and re.fullmatch(r'[0-9a-f]{16}', target):
             try:
                 record = json.loads((bootstrap / (target + '.json')).read_text(encoding='utf-8'))
+                for service in record.get('services') or []:
+                    print('Service : %s, port %s, by Port' % (terminal_safe(service.get('id')), terminal_safe(service.get('local_port'))))
+                for service in record.get('web_services') or []:
+                    print('Service : %s, port %s, %s://%s' % tuple(terminal_safe(service.get(key), limit=253) for key in (
+                        'name', 'local_port', 'public_scheme', 'hostname')))
                 approval = record.get('entry_approval')
                 if isinstance(approval, dict):
                     print('Platform: %s' % terminal_safe(approval.get('platform')))

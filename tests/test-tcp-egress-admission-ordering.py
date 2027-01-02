@@ -36,6 +36,9 @@ def _load(name: str, path: Path):
 
 
 EG = _load("frp_egress_control", ROOT / "lib" / "frp_egress_control.py")
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 RT = _load("frp_egress_runtime", ROOT / "lib" / "frp_egress_runtime.py")
 TCP = _load("drlink_tcp_egress", ROOT / "server" / "drlink-tcp-egress.py")
 
@@ -129,7 +132,7 @@ class TcpEgressAdmissionOrdering(unittest.TestCase):
                 self.entered.append(source_ip)
             try:
                 if not admitted:
-                    if not state.try_acquire():
+                    if not state.try_acquire(relay_id):
                         self._audit_reject(source_ip, relay_id)
                         return
                     acquired = True
@@ -153,7 +156,7 @@ class TcpEgressAdmissionOrdering(unittest.TestCase):
                 if source_acquired:
                     state.release_source(source_ip)
                 if acquired:
-                    state.release()
+                    state.release(relay_id)
 
         TCP.handle_tcp_client = handler
 
@@ -299,8 +302,28 @@ class TcpEgressAdmissionOrdering(unittest.TestCase):
             self.assertEqual(self.entered, [], "no worker body may run")
         # Every slot the failed workers reserved must be back.
         for _ in range(limit):
-            self.assertTrue(state.try_acquire(), "global capacity leaked")
+            self.assertTrue(state.try_acquire("r"), "global capacity leaked")
             self.assertTrue(state.try_acquire_source("127.0.0.1"), "source capacity leaked")
+
+
+class RelayShare(unittest.TestCase):
+    def test_one_relay_leaves_the_others_their_share(self):
+        state = TCP.TcpEgressState.__new__(TCP.TcpEgressState)
+        state._lock, state.shutting_down, state.max_concurrent = threading.Lock(), False, 8
+        state._servers, state._per_relay = {"busy": None, "quiet": None}, {}
+        taken = 0
+        while state.try_acquire("busy"):
+            taken += 1
+        self.assertEqual(taken, 6, "2 relays: each keeps 8 // 4")
+        self.assertTrue(state.try_acquire("quiet"))
+        self.assertTrue(state.try_acquire("quiet"))
+        self.assertFalse(state.try_acquire("quiet"))
+        state.release("busy")
+        self.assertTrue(state.try_acquire("quiet"), "free places are for everyone")
+        for relay, count in (("busy", 5), ("quiet", 3)):
+            for _ in range(count):
+                state.release(relay)
+        self.assertEqual(state._per_relay, {})
 
 
 class ServeLifecycle(unittest.TestCase):
@@ -326,14 +349,30 @@ class ServeLifecycle(unittest.TestCase):
             seen["sync"].append(state)
             state._servers.update(servers)
 
+        stop = threading.Event()
+
         def fake_effective(state):
             seen["effective"].append(state)
+            stop.set()      # ask serve() to shut down once startup has published its state
 
-        with mock.patch.object(TCP.RT, "PolicyCache", return_value=mock.MagicMock()), \
-                mock.patch.object(TCP, "sync_listeners", side_effect=fake_sync), \
-                mock.patch.object(TCP, "_write_effective", side_effect=fake_effective), \
-                mock.patch.object(TCP.time, "sleep", side_effect=KeyboardInterrupt):
-            TCP.serve(Path("/nonexistent/config.json"))
+        outcome = {}
+
+        def run():
+            try:
+                with mock.patch.object(TCP.RT, "PolicyCache", return_value=mock.MagicMock()), \
+                        mock.patch.object(TCP, "sync_listeners", side_effect=fake_sync), \
+                        mock.patch.object(TCP, "_write_effective", side_effect=fake_effective):
+                    TCP.serve(Path("/nonexistent/config.json"), stop_event=stop)
+            except BaseException as exc:      # noqa: BLE001 - reported below
+                outcome["error"] = exc
+
+        # serve() waits on its stop Event (not time.sleep); bound the wait so a regression
+        # in the shutdown path fails the test instead of hanging the whole suite.
+        runner = threading.Thread(target=run, name="serve-under-test", daemon=True)
+        runner.start()
+        runner.join(30)
+        self.assertFalse(runner.is_alive(), "serve() did not return after its stop event was set")
+        self.assertNotIn("error", outcome, outcome.get("error"))
         self.assertTrue(seen["sync"], "serve must synchronise listeners at startup")
         self.assertTrue(seen["effective"], "serve must publish effective state at startup")
         state = seen["sync"][0]

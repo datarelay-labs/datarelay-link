@@ -3,14 +3,46 @@
 Long-running commands on a Managed Host run as durable Agent-owned jobs instead of one
 synchronous `exec`. `exec` itself is unchanged (same schema, same 30 s behaviour).
 
+## NRA lifecycle follow-up (development candidate)
+
+The POSIX Agent supervisor now shares a per-job condition for waiting poll
+requests. Output-size changes and durable metadata transitions notify waiters;
+the existing monitor still enforces deadlines, output limits and process
+lifecycle. The public tool, cursor, timeout and ownership contracts below stay
+unchanged. Windows retains its existing Job Object executor. Actual native
+host restart, cancellation, handle and working-set qualification remains
+required; the Python and PowerShell fixture results do not establish installed
+Windows or macOS behavior.
+
+The integrated source includes Linux pidfd exit observation (older-kernel fallback), native bounded stdin/child output pump and partial-write accounting. NRA-2A/2B source integration adds bounded transport admission, held claim waiting and Agent communication; NRA-4A integrates bounded file/process helpers without replacing this durable supervisor. Preserve current job IDs, identity/attempt ownership, signed claim/complete, nonce/MAC, timeout, cursors, no replay and restart metadata. Complete the [expanded roadmap](DATA_RELAY_ROADMAP.md) before integrated testing; Windows Job Object remains, full port conditional.
+
 ## MCP tools (Managed Hosts only)
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `job_start(endpoint, command, execution_timeout?)` | Start a job, returns `job_id` | Default 3600 s, 1..86400 s. `server:self` is rejected; use `server_exec`. |
+| `job_start(endpoint, command, execution_timeout?, run_as?, request_id?)` | Start a job, returns `job_id` | Default 3600 s, 1..86400 s. `server:self` is rejected; use `server_exec`. |
 | `job_poll(job_id, stdout_cursor?, stderr_cursor?, wait_ms?)` | State and bounded output | Byte cursors, 64 KiB pages, `wait_ms` <= 5000. |
 | `job_input(job_id, data_b64?, eof?)` | Write stdin / close stdin | 64 KiB per chunk, 1 MiB total. |
 | `job_stop(job_id)` | Graceful stop, then bounded force kill | Idempotent. |
+
+A start is answered with `STARTING` before the Managed Host has it. When the host refuses the command before it
+starts, `job_poll`, `job_input` and `job_stop` answer with state `REJECTED` and the reason of the host in `error`;
+the reserved capacity is free again. A refused operation is on record in the AI activity as `DENY` with its reason.
+
+### When the answer to a start got lost
+
+A connection can end after the Server accepted a job and before the caller read its `job_id`. A caller that gives
+`request_id`, an ID of its choice that is new for each command (8 to 128 of `A-Z a-z 0-9 . _ : -`), repeats the call
+unchanged with the same ID. The Server stores the ID in the same transaction as the job, so the repeated call returns
+the state and output of that job with `repeated_request: true` and starts nothing. Then `job_poll` and `job_stop` work as usual.
+
+- The ID counts for the AI Identity that used it. Another identity learns nothing about it.
+- The same ID with another command, host, account or time limit is refused.
+- AI Access is evaluated again as for every operation; without the right to run the command there is no answer.
+- The ID is kept for 7 days. A call without `request_id` works as before: a repeated one is a new job.
+- `server_exec`, `server_run` and `server_git` take the same `request_id`. Their jobs end with the MCP service; a
+  repeated call then says that the request was accepted and was not started again.
+- Input is never sent twice for the caller. `stdin_accepted_bytes` in the answer of a poll says how much was taken.
 
 All four are authorized under the existing `exec` AI Access grant. No new capability name
 exists, so the AI Access policy schema and CLI are unchanged.
@@ -32,7 +64,8 @@ ChatGPT Web, Claude Web, Claude Code and Codex has not been qualified by that sc
 
 `execution_timeout` is the lowest of three limits; a request above the lowest one is denied
 (`DENY: execution_timeout N exceeds effective cap M seconds (source: ...)`) and audited with the
-requested value, the effective cap and its source:
+requested value, the effective cap and its source. A host with approved execution accounts applies its own
+limit itself: the job becomes `REJECTED` with `execution_timeout N exceeds the limit of this Managed Host (M seconds)`.
 
 - Server: `managed_job_timeout_cap_seconds` in the Server configuration. When unset the Server adds
   no cap below the 86400 s hard maximum; the default `execution_timeout` itself is 3600 s.
@@ -67,15 +100,52 @@ an `exit` file, bounded output (1 MiB per stream, overflow = `OUTPUT_LIMIT`), TE
 whole tree, TTL reaping, and restart recovery by PID start token (`UNKNOWN` when it cannot be
 proven; it never guesses).
 
+A host with approved execution accounts runs every job in a systemd unit of its own:
+
+- The end of one job never holds up the supervision of the others. A unit that ignores the request to stop is killed
+  by systemd after one second.
+- A process that the command moved out of its unit (`su - user -c 'app &'`, `systemd-run --scope`) runs on. It can hold
+  the output open; that is given up after one second. The job then ends as usual with its exit status and
+  `reason: output_incomplete`. Redirect the output of such a process.
+- On Windows the exit status is that of the last program, when it failed, or of `exit`. Otherwise PowerShell's own rule for
+  `-Command` counts: 1 when the last statement did not succeed, also when its error was hidden or caught, else 0.
+- Exit status 125 and 200 to 255 is reported as the command's own when the command itself had started. Otherwise the
+  state is `UNKNOWN`, because systemd uses the same numbers for a failed launch.
+- `reason` names every other end: `output_limit`, `authority_revoked`, `native_execution_deadline`, `stop_requested`.
+  `exec` returns it with a sentence in `error`.
+
+### Windows
+
+The Windows Agent answers the same operations with the same states, limits and cursors; no command and no permission is
+new. A job runs under the account that is approved on the host for commands, in a Windows Job Object without breakaway:
+
+- Every end takes all processes of the job with it: its own end, `job_stop`, the time limit, the output limit, the
+  withdrawal of the approval and the end of the Agent. A process that a job starts through another service of Windows
+  (WMI, the task scheduler) is not one of its own.
+- The command is Windows PowerShell 5.1, as for `exec`, and may be 64 KiB long. It reads the input of `job_input` with
+  `[Console]::In`, and a program that it starts reads the same input. `Read-Host` needs a terminal and does not work.
+- `reason` names the end: `stop_requested`, `execution_deadline`, `output_limit`, `authority_revoked` (the approval of
+  the host was withdrawn or changed, noticed within a second), `authority_unconfirmed` (no signed answer of the Server
+  for two minutes, so the Server could not have stopped the job).
+- When the Agent is stopped, restarted or updated, Windows ends its jobs. Afterwards such a job is `UNKNOWN` with
+  `agent_restarted`; its output up to then can be read. It is never run again, also not for the same request.
+- Records are in `state\ai-jobs` of the product folder, readable by SYSTEM and Administrators, for one hour after the
+  end of the job. They hold the output and a checksum of the command, not the command.
+
+## Clocks
+
+The clock of a Managed Host may differ from the Server by up to 300 seconds, as for every signed management request.
+The Agent counts the time of a claimed operation from the signed exchange that delivered it, on its monotonic clock, and
+counts the whole exchange as used. So a difference neither refuses an operation nor lengthens its authority. With a
+larger difference nothing runs, and the answer names the clock.
+
 ## Unattended jobs and lost results
 
 - `MCPBridge.sweep_managed_jobs()` re-authorizes every active reservation inside its execution
   window (disabled principal, revoked or changed rule, command no longer matched) and queues a
   grant-free `job_stop` once. For authorized jobs, it makes a zero-wait state poll with cursors at
   the Agent output-spool ceiling. This observes terminal state without consuming caller output and
-  releases server quota even when the caller no longer polls. It runs every 30 s
-  (`DRLINK_MCP_JOB_SWEEP_SECONDS`, 0 turns it off) in the single-worker bridge and in worker 0 of a
-  multi-worker bridge.
+  releases server quota even when the caller no longer polls. The Server-side sweeper is started by `drlink_mcp_control.py` and runs this reconciliation every 30 s (`DRLINK_MCP_JOB_SWEEP_SECONDS`, 0 turns it off); it is not tied to a worker-0 or multi-worker bridge topology.
 - If the Agent link drops, a failed `job_start` still returns the server-assigned `job_id` with
   `retryable: false` and a hint to `job_poll` instead of resubmitting; lost `job_poll`/`job_stop`
   results are `retryable: true`, lost `job_input` is `retryable: false`.
@@ -96,8 +166,10 @@ interpret that error as proof that no earlier response was delivered.
 
 Spool limits are 4 MiB per result, 1 GiB total and 4,096 available results. Unconsumed output
 expires after seven days by default. `DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS` may set a retention
-from 60 seconds through one year; malformed or out-of-range values are rejected. The Bridge refuses to start (exit with a configuration error, before
-any worker is forked or port opened) when the value is invalid, instead of failing at the first job completion. A Control Plane
+from 60 seconds through one year; malformed or out-of-range values are rejected. The MCP service checks the value before it opens
+a port: when it is invalid, `drlink-mcp-bridge` exits with status 78, the journal (`journalctl -u drlink-mcp-bridge`) states the
+accepted range and the fix, and systemd does not restart it until the setting is corrected. A software update on a Server with an
+invalid value fails its MCP health check and rolls back; correct the setting first. A Control Plane
 opened with an invalid value skips startup recovery and leaves existing results unchanged. A result rejected by a size/capacity bound or expired by retention is
 recorded as `output_expired`; it is never silently truncated. Orphan stage files are swept at
 startup, at most once per minute during claims, and from the Bridge's existing periodic job sweep,
@@ -123,11 +195,45 @@ preventing excess execution over quickly reclaiming capacity when no caller poll
 
 ## Remaining qualification (tracked on #302)
 
-The rule-level execution cap needs a separate policy field and owner decision; the synchronous
-`exec_timeout` is not reused. Optional PTY/ConPTY and real Windows/macOS/remote-host, transport
+The rule-level execution cap is `job-timeout` of the AI Access Rule (see above). Optional PTY/ConPTY is not part of the contract. Real macOS/remote-host, transport
 disconnect/reconnect and four-client
 evidence remain open. The Linux Bridge-to-Agent fixture covers command durations of 10, 29, 31,
 60 and 300 seconds; those local receipts do not establish cross-platform or actual-client behavior.
-The native Windows executor explicitly returns `UNSUPPORTED` for asynchronous Managed Host job
-operations before invoking its synchronous shell executor; this prevents accidental command
-execution but does not implement Windows long-job supervision or ConPTY.
+The Windows supervisor is covered by `tests/windows/test-native-ai-jobs.ps1` with real processes on
+Windows PowerShell 5.1 and PowerShell 7.
+
+## UEI durable execution identity (source integrated; installed qualification open)
+
+Keep the existing JobSupervisor, job IDs, timeout caps, cursors, claim/complete protocol and terminal metadata. Bind job_start to the approved local default or explicit allowed run_as and exact account identity; poll/input/stop inherit it without switch. Recheck current grants and independently bound local expiry during disconnection; the Server sweep is additional protection, not the offline authority. Account/group/default changes, revocation and expiry fence access and terminate tracked descendants through native containment. Restart verifies process start/boot, account identity, grant expiry and containment; unknown execution is quarantined and never replayed. Existing process-group cleanup and 30-second Server sweep alone do not establish detached descendant termination or offline expiry. Apply the same contract to transient Server jobs; public compatibility is retained until versioned UEI qualification.
+
+The selected UEI Linux boundary uses owner-controlled native containment and terminal receipts, not the existing shell wrapper's child-written `exit` file. The private job root stays owned by the existing management owner. The fixed OS execution limit is distinct from renewable local authorization expiry; the supervisor must enforce the latter and a native watchdog/dependency must stop owned workloads if that supervisor fails. Existing process-group signaling, PID-only recovery and an unconditional watchdog heartbeat are insufficient. Recover exact terminal state or quarantine; never replay a command after uncertain launch. See the native fixture evidence and contract in [Control Plane Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target).
+
+### Bounded Command source increment (UEI-3, development only)
+
+The existing signed claim endpoint and `ai_jobs` row now carry exact-attempt
+renewal sequence, expiry and sticky revocation. For negotiated short Commands,
+renewal revalidates the original complete Rule, enrolled target and approved
+account/profile; the authenticated receipt grants at most eight seconds,
+never beyond the original 30-second claim/rule deadline. The Agent subtracts
+request transit time and does not revive an expired receipt. The pre-exec
+child also checks the initial lease deadline, independently of the fixed
+OS maximum. A transient systemd unit with no InvocationID is not a running
+identity: only the exact locally owned live submission in its initial
+inactive/dead state may remain STARTING. Recovery and signaling still require
+a real matching invocation. Metadata/file/directory durability failures fence
+new admission and suppress unconfirmed receipts and their retention deletion
+in the current process. This is not a durable cross-restart security floor.
+The Linux owner watchdog is integrated in the existing Agent service source:
+Type=notify, NotifyAccess=main, a six-second systemd watchdog and BindsTo/After
+on each native workload. READY follows recovery; heartbeats follow only a
+completed authority/lifecycle scan within two seconds under the existing
+admission lock. Pending, stalled or failed checks do not refresh authority;
+expired local lease or lost owner causes containment and never re-execution.
+Native admission binds the exact owner unit, invocation and process start
+identity. The pre-exec guard rejects a replaced owner. Unbound native Agent
+Command execution is not advertised in the installed-root path. No separate
+watchdog service or job registry is introduced. The fixed systemd runtime
+ceiling remains independent of the lease. An isolated native fixture exercised
+local expiry without renewal and a deliberately blocked supervisor, including
+a descendant in a separate process session. This is not a network-loss,
+installed-service or production qualification result. The source integrates long-job and Server-self adaptations; installed and mixed-version qualification remain pending. The public job contract is unchanged.

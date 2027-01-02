@@ -8,7 +8,7 @@ python3 - "$ROOT/release-manifest.json" <<'PY' || fail "supported_frp_versions"
 import json, sys
 from pathlib import Path
 data = json.loads(Path(sys.argv[1]).read_text())
-pin = data["supported_frp_versions"]["0.71.0"]
+pin = data["supported_frp_versions"]["0.72.1"]
 assert pin["status"] == "tested"
 assert pin["websocket_path"] == "/~!frp"
 assert len(pin["amd64_sha256"]) == 64
@@ -27,7 +27,7 @@ export FRP_COMPAT_STAGE="$STAGE"
 export FRP_COMPAT_OFFLINE=1
 export FRP_COMPAT_RUN_ID=wsfail
 printf 'package net\nconst FrpWebsocketPath = "/wrong"\n' >"$STAGE/websocket.go"
-if "$ROOT/scripts/check-frp-compatibility.sh" 0.71.0 >/tmp/frp-ws.out 2>/tmp/frp-ws.err; then
+if "$ROOT/scripts/check-frp-compatibility.sh" 0.72.1 >/tmp/frp-ws.out 2>/tmp/frp-ws.err; then
   fail "wrong websocket path should fail"
 fi
 grep -q 'BREAKING_WEBSOCKET_PATH=FAIL' /tmp/frp-ws.out /tmp/frp-ws.err || fail "websocket fail marker"
@@ -39,7 +39,7 @@ printf 'package net\nconst FrpWebsocketPath = "/~!frp"\n' >"$STAGE/websocket.go"
 export FRP_COMPAT_RUN_ID=wsonly
 export FRP_COMPAT_SKIP_ARCHIVES=1
 set +e
-"$ROOT/scripts/check-frp-compatibility.sh" 0.71.0 >/tmp/frp-ws-ok.out 2>/tmp/frp-ws-skip.err
+"$ROOT/scripts/check-frp-compatibility.sh" 0.72.1 >/tmp/frp-ws-ok.out 2>/tmp/frp-ws-skip.err
 skip_rc=$?
 set -e
 [[ "$skip_rc" -ne 0 ]] || fail "SKIP_ARCHIVES must not produce PASS"
@@ -56,7 +56,7 @@ pass "UPGRADE_DOCS"
 
 export FRP_UPSTREAM_VERSION_OVERRIDE="0.99.0"
 "$ROOT/tools/frp-upstream" >/tmp/frp-up.out
-grep -q 'Tested FRP    : 0.71.0' /tmp/frp-up.out || fail "tested version"
+grep -q 'Tested Relay Engine (FRP)    : 0.72.1' /tmp/frp-up.out || fail "tested version"
 grep -q 'Upstream      : 0.99.0' /tmp/frp-up.out || fail "upstream override"
 grep -q 'No update was performed' /tmp/frp-up.out || fail "no install"
 grep -q 'sudo drlink system update engine' /tmp/frp-up.out || fail "canonical engine update guidance"

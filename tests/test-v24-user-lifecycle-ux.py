@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 import frp_cli_catalog as catalog
@@ -133,8 +134,9 @@ class UserLifecycleUxCoverage(unittest.TestCase):
         frpctl = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
         create = (ROOT / "tools" / "frp-create-client").read_text(encoding="utf-8")
         self.assertIn('echo "Connect a Managed Host"', frpctl)
-        self.assertIn('echo "Managed Host details"', frpctl)
-        self.assertIn("Managed Host name:", frpctl)
+        guided = (ROOT / "lib" / "drlink_server_setup.py").read_text(encoding="utf-8")
+        self.assertIn('"Managed Host name', guided)
+        self.assertNotIn("Client name", guided)
         self.assertNotIn('echo "Connect a new client"', frpctl)
         self.assertNotIn('echo "Client details"', frpctl)
         self.assertIn("Managed Host details", create)

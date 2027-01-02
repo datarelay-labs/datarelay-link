@@ -153,6 +153,25 @@ class EgressSQLiteAuthorityTests(unittest.TestCase):
                 self._check(report, check_id, doctor.FAIL)
                 self.assertEqual(report.overall(), "FAIL")
 
+    def test_a_gateway_that_does_not_take_over_the_current_policy_fails(self):
+        for path, check_id in ((self.HTTP_EFFECTIVE, "EGRESS_EFFECTIVE_CONFIG"), (self.TCP_EFFECTIVE, "EGRESS_TCP_EFFECTIVE")):
+            with self.subTest(path=path), patch.object(doctor, "POLICY_APPLY_SECONDS", 0):
+                root = self._fixture()
+                data = json.loads((root / path).read_text())
+                self._json(root, path, dict(data, policy_generation=data["policy_generation"] - 1))
+                report, _ = self._diagnose(root)
+                row = self._check(report, check_id, doctor.FAIL)
+                self.assertIn("earlier policy", row["message"])
+                self.assertEqual(report.overall(), "FAIL")
+
+    def test_a_change_of_a_moment_ago_gets_its_time(self):
+        root = self._fixture()
+        data = json.loads((root / self.HTTP_EFFECTIVE).read_text())
+        self._json(root, self.HTTP_EFFECTIVE, dict(data, policy_generation=data["policy_generation"] - 1))
+        with patch.object(doctor.time, "sleep", side_effect=lambda _s: self._json(root, self.HTTP_EFFECTIVE, data)):
+            effective, stale = doctor._read_effective(doctor.Paths(str(root)), "/" + self.HTTP_EFFECTIVE, data["policy_generation"])
+        self.assertEqual((effective, stale), (data, ""))
+
     def test_missing_obsolete_json_keeps_existing_bad_effective_snapshot_severities(self):
         for path, check_id, health_key in ((self.HTTP_EFFECTIVE, "EGRESS_EFFECTIVE_CONFIG", "policy_healthy"),
                                            (self.TCP_EFFECTIVE, "EGRESS_TCP_EFFECTIVE", "healthy")):

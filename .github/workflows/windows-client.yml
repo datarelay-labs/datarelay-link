@@ -6,6 +6,7 @@ on:
     tags:
       - 'v*'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -26,10 +27,11 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
           required=true
-          if [[ "$EVENT_NAME" == pull_request && "$BASE_REF" != feature/v2.4.0-final-product-closure && "$HEAD_REF" != qualification/* ]]; then
+          if [[ "$EVENT_NAME" == pull_request && "$BASE_REF" != feature/v2.4.0-final-product-closure && "$HEAD_REF" != qualification/* && ! ( "$BASE_REF" == main && "$DRAFT" == false ) ]]; then
             # The PR checkout is the synthetic merge commit. Compare with its
             # first parent so all changes introduced by the PR are included.
             # On ambiguous history, qualify instead of silently skipping.

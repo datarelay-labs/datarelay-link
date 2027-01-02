@@ -1,0 +1,16 @@
+[Unit]
+Description=Data Relay Link web relay sockets
+# They outlive the relay: a restart loses connections, not arrivals.
+
+[Socket]
+ListenStream=/run/drlink-relay/tls.sock
+ListenStream=/run/drlink-relay/http.sock
+ListenStream=/run/drlink-relay/control.sock
+ListenStream=127.80.255.254:64999
+# The relay accepts each peer by its account, not by file permission.
+SocketMode=0666
+DirectoryMode=0711
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

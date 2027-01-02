@@ -126,6 +126,11 @@ def hux_rs_003(env: ScenarioEnv) -> None:
         preserve_endpoint_port=port,
     )
     port2 = _port_of(disabled) or port
+    server_row = h.server_plane.conn.execute(
+        "SELECT enabled FROM published_services WHERE name = ? COLLATE NOCASE", ("ssh-toggle",)
+    ).fetchone()
+    expect_true(server_row is not None and int(server_row["enabled"]) == 0,
+                "Remote Service remained enabled on Server after disable", evidence=str(disabled))
     if port and port2:
         expect_eq(int(port2), int(port), message="Disable changed endpoint port identity")
         _mirror_agent_row(h, "ssh-toggle", int(port2), enabled=False)
@@ -170,8 +175,14 @@ def hux_rs_004(env: ScenarioEnv) -> None:
         preserve_endpoint_port=port,
     )
     port2 = _port_of(enabled)
-    if port and port2:
-        expect_eq(int(port2), int(port), message="Enable changed endpoint port")
+    expect_true(enabled.get("enabled") is True, "Remote Service did not return enabled state", evidence=str(enabled))
+    server_row = h.server_plane.conn.execute(
+        "SELECT enabled, public_port FROM published_services WHERE name = ? COLLATE NOCASE", ("ssh-en",)
+    ).fetchone()
+    expect_true(server_row is not None and int(server_row["enabled"]) == 1,
+                "Remote Service remained disabled on Server after enable", evidence=str(enabled))
+    expect_true(port is not None and port2 is not None, "Enable lost endpoint port", evidence=str(enabled))
+    expect_eq(int(port2), int(port), message="Enable changed endpoint port")
 
 
 @scenario(
@@ -211,13 +222,18 @@ def hux_rs_006(env: ScenarioEnv) -> None:
     import drlink_mgmt_sync as mgmt
 
     h, _created, _port = _create_rs(env, "ssh-del")
-    mgmt.delete_remote_service_on_server(root=str(h.agent_root), name="ssh-del")
-    h.agent_plane.conn.execute("DELETE FROM agent_remote_services WHERE name = ? COLLATE NOCASE", ("ssh-del",))
-    h.agent_plane.conn.commit()
-    s = CliSession(root=h.agent_root, context=ExecutionContext.AGENT_HOST, recorder=env.recorder)
-    r = s.run("show", "remote-service", "ssh-del")
-    expect_true(
-        r.rc != 0 or "not found" in r.combined.lower(),
-        "Deleted Remote Service still presented as active",
-        evidence=r.combined,
-    )
+    deleted = mgmt.delete_remote_service_on_server(root=str(h.agent_root), name="ssh-del")
+    expect_true(deleted.get("deleted") is True or deleted.get("status") in ("DELETED", "OK"),
+                "Server did not confirm Remote Service deletion", evidence=str(deleted))
+    server_row = h.server_plane.conn.execute(
+        "SELECT s.id, s.enabled, m.delete_pending FROM published_services s "
+        "JOIN remote_service_meta m ON m.service_id=s.id WHERE s.name = ? COLLATE NOCASE", ("ssh-del",)
+    ).fetchone()
+    expect_true(server_row is None or int(server_row["delete_pending"]) == 1,
+                "Server did not remove or mark Remote Service for deletion",
+                evidence="%s; row=%s" % (deleted, dict(server_row) if server_row else None))
+    # No Agent runs here to take the tunnel down, so a row that waits for it is a request, not a deletion.
+    if server_row is not None:
+        port = h.server_plane.conn.execute("SELECT public_port FROM published_services WHERE id=?", (server_row["id"],)).fetchone()[0]
+        expect_true(port is not None and deleted.get("status") != "DELETED",
+                    "A deletion that still waits for the Agent was reported as done", evidence=str(deleted))

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import platform
+import shutil
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -28,13 +30,15 @@ def lifecycle_state_path(root: Optional[str] = None) -> Path:
     return Path("/var/lib/drlink/agent-lifecycle.json")
 
 def load_lifecycle_intent(root: Optional[str] = None) -> str:
+    """"running", "paused", or "unknown" for a record that exists and cannot be read."""
     path = lifecycle_state_path(root)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        intent = json.loads(path.read_text(encoding="utf-8"))["intent"]
+    except FileNotFoundError:
         return "running"
-    intent = str(data.get("intent") or "").strip().lower()
-    return intent if intent in VALID_INTENTS else "running"
+    except (OSError, ValueError, KeyError, TypeError):
+        return "unknown"
+    return intent if intent in VALID_INTENTS else "unknown"
 
 
 def set_lifecycle_intent(intent: str, root: Optional[str] = None) -> Path:
@@ -49,7 +53,10 @@ def set_lifecycle_intent(intent: str, root: Optional[str] = None) -> Path:
         "intent": value,
         "updated_at": int(time.time()),
     }
-    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     return path
@@ -110,8 +117,13 @@ def disconnect_once(root: Optional[str] = None) -> dict:
 
 
 def reconcile_once(root: Optional[str] = None) -> dict:
-    if load_lifecycle_intent(root) == "paused":
+    intent = load_lifecycle_intent(root)
+    if intent == "paused":
         return {"status": "PAUSED", "updated": 0}
+    if intent == "unknown":
+        _say("the record of a pause cannot be read (%s); nothing is started. Write it anew with: "
+             "sudo drlink system resume, or: sudo drlink system pause" % lifecycle_state_path(root))
+        return {"status": "DEFERRED", "updated": 0, "reason": "unreadable lifecycle record"}
     # Unix software upgrades restart this worker before their protected-state
     # verification. A stable, shared lock keeps that restart from writing a
     # runtime projection inside the upgrade's byte-preservation window.
@@ -130,25 +142,107 @@ def reconcile_once(root: Optional[str] = None) -> dict:
         # A crashed Apply has released its process lock, but its transaction
         # may still own an unresolved Server generation. Do not let the worker
         # restart or reproject it before explicit authenticated recovery.
-        pending = lock.with_name("apply-pending.json")
-        if os.path.lexists(pending):
-            return {"status": "DEFERRED", "updated": 0, "reason": "pending Apply recovery"}
-        return _reconcile_once(root)
+        for name, reason, recovery in (
+                ("apply-pending.json", "pending Apply recovery", "sudo drlink system synchronize"),
+                ("enroll-pending.json", "pending enrollment recovery", "the same installation command as before")):
+            if os.path.lexists(lock.with_name(name)):
+                _say("the Agent waits and shows as disconnected on the Server: %s (%s). Complete it with: %s"
+                     % (reason, lock.with_name(name), recovery))
+                return {"status": "DEFERRED", "updated": 0, "reason": reason}
+        result = _reconcile_once(root)
+    # It takes the lock of software upgrades itself, and a fault in it never stops the services.
+    follow_execution_policy(root)
+    return result
+
+
+REPEAT_SECONDS = 600
+_said: dict = {}
+
+
+def _say(problem: str) -> None:
+    """One line in the journal for a problem, and again only when it lasts."""
+    now = time.monotonic()
+    if now - _said.get(problem, float("-inf")) >= REPEAT_SECONDS:
+        _said.clear()
+        _said[problem] = now
+        logging.getLogger(__name__).warning("%s", problem)
+
+
+def rotate_macos_logs() -> None:
+    """launchd bounds no log. Copy and cut, because frpc keeps the file open."""
+    state = os.environ.get("FRP_MACOS_STATE_ROOT") or "/Library/Application Support/drlink"
+    limit = int(os.environ.get("FRP_MACOS_LOG_MAX_BYTES") or 5242880)
+    keep = int(os.environ.get("FRP_MACOS_LOG_KEEP") or 3)
+    for name in ("frpc.out.log", "frpc.err.log"):
+        path = Path(state) / "logs" / name
+        if limit <= 0 or keep <= 0 or not path.is_file() or path.stat().st_size <= limit:
+            continue
+        for number in range(keep - 1, 0, -1):
+            older = path.with_name("%s.%d" % (name, number))
+            if older.exists():
+                os.replace(older, path.with_name("%s.%d" % (name, number + 1)))
+        shutil.copy2(path, path.with_name(name + ".1"))
+        os.truncate(path, 0)
+
+
+def follow_web_connection(heartbeat, root: Optional[str] = None) -> None:
+    """Names published by hostname have their own connection; its trouble is only its own."""
+    if "web_connection" not in (heartbeat or {}) or (root and str(root) != "/"):
+        return
+    try:
+        import drlink_web_agent
+        drlink_web_agent.follow(heartbeat["web_connection"])
+    except Exception as exc:
+        logging.getLogger(__name__).warning("web connection is not up to date: %s", exc)
+
+
+# The decision about AI execution that the last signed answer carried.
+_execution_decision = None
+
+
+def follow_execution_policy(root: Optional[str] = None) -> bool:
+    """Carry out what the Server decided about AI execution here, and report it at once."""
+    global _execution_decision
+    decision, _execution_decision = _execution_decision, None
+    if decision is None:
+        return False
+    from drlink_v24_runtime import apply_execution_policy, local_execution_receipt
+    before = local_execution_receipt(root)
+    log = logging.getLogger(__name__)
+    try:
+        receipt = apply_execution_policy(decision, root)
+    except Exception as exc:
+        _say("AI execution is not as the Server decided: %s" % exc)
+        return False
+    if receipt == before:
+        return False            # refused or blocked as before; the Server repeats an open decision with each answer
+    log.warning("AI execution: decision %d of the Server is %s%s", receipt["serial"], receipt["state"],
+                ": " + receipt["reason"] if receipt["reason"] else "")
+    try:
+        heartbeat_once(root)
+    except Exception as exc:
+        log.warning("the result is reported with the next heartbeat: %s", exc)
+    return True
 
 
 # Set when a heartbeat could not reach the Server. The Server only requests
 # reconciliation after >AGENT_HEARTBEAT_SECONDS of silence, so a shorter outage
 # in which the Server catalog changed would otherwise never reach this Agent.
 _reconnect_sync_pending = False
+# Whether the Server knows names of this Agent that are published by hostname.
+_web_names = False
 
 
 def _reconcile_once(root: Optional[str] = None) -> dict:
-    global _reconnect_sync_pending
+    global _execution_decision, _reconnect_sync_pending, _web_names
     try:
         heartbeat = heartbeat_once(root)
     except Exception:
         _reconnect_sync_pending = True
         raise
+    _web_names = bool((heartbeat or {}).get("web_names"))
+    _execution_decision = (heartbeat or {}).get("execution_policy")
+    follow_web_connection(heartbeat, root)
     reconnect_sync = _reconnect_sync_pending
     server_requests_reconciliation = bool((heartbeat or {}).get("reconcile_required", False))
     from drlink_control_plane import ControlPlane
@@ -198,22 +292,35 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         plane.close()
 
 def worker(root: Optional[str] = None) -> int:
+    from drlink_mgmt_sync import agent_management_transport
+    with agent_management_transport():
+        return _worker_loop(root)
+
+
+def _worker_loop(root: Optional[str] = None) -> int:
     idle = max(5, int(os.environ.get("DRLINK_LIFECYCLE_IDLE_SECONDS") or DEFAULT_IDLE_SECONDS))
     retry = max(1, int(os.environ.get("DRLINK_LIFECYCLE_RETRY_SECONDS") or DEFAULT_RETRY_SECONDS))
+    from drlink_mcp_runtime import publish_runtime_metrics
     backoff = retry
     while True:
         try:
             result = reconcile_once(root)
+            publish_runtime_metrics()
+            if platform.system() == "Darwin":
+                rotate_macos_logs()
             status = str(result.get("status") or "").upper()
             if status in ("OFFLINE", "DEGRADED", "DEFERRED"):
                 time.sleep(backoff)
                 backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
             else:
                 backoff = retry
-                time.sleep(idle)
+                # A name published on the Server should not wait for a slow round.
+                time.sleep(min(idle, 10) if _web_names else idle)
         except KeyboardInterrupt:
             return 0
-        except Exception:
+        except Exception as exc:
+            _say("the Agent could not be brought up to date: %s: %s" % (type(exc).__name__, exc))
+            publish_runtime_metrics()
             time.sleep(backoff)
             backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
 

@@ -265,13 +265,13 @@ class HotPathEfficiency(unittest.TestCase):
         """The full integrity + foreign-key scan must still run exactly once per authorization."""
         self._seed(clients=2, services=2)
         scans = []
-        orig = CP.integrity_check
+        orig = CP.decision_integrity_check
 
         def counting(conn):
             scans.append(1)
             return orig(conn)
 
-        CP.integrity_check = counting
+        CP.decision_integrity_check = counting
         try:
             plane = self._readonly_plane()
             try:
@@ -280,7 +280,7 @@ class HotPathEfficiency(unittest.TestCase):
             finally:
                 plane.close()
         finally:
-            CP.integrity_check = orig
+            CP.decision_integrity_check = orig
         self.assertEqual(len(scans), 1)
 
 

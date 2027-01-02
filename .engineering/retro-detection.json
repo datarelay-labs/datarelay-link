@@ -18,7 +18,7 @@
      "CentralQueueLifecycle.test_cli_cancels_pending_request"
     ]
    },
-   "expect": "FAIL: test_pending_request_blocks_service_object_delete_and_recreate|FAIL: test_terminal_request_does_not_block_service_object_delete|FAIL: test_pending_request_visible_after_more_than_100_newer_terminal_rows|FAIL: test_cancel_pending_request|FAIL: test_cancel_without_pending_request_is_refused|FAIL: test_duplicate_destination_service_in_pending_request_is_refused|FAIL: test_cli_cancels_pending_request"
+   "expect": "FAIL: CentralQueueLifecycle.test_pending_request_blocks_service_object_delete_and_recreate|FAIL: CentralQueueLifecycle.test_pending_request_visible_after_more_than_100_newer_terminal_rows|FAIL: CentralQueueLifecycle.test_duplicate_destination_service_in_pending_request_is_refused|FAIL: CentralQueueLifecycle.test_cli_cancels_pending_request"
   },
   {
    "id": "IA-05/06",
@@ -37,7 +37,7 @@
      "RemoteServiceDistributedAtomicity.test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted"
     ]
    },
-   "expect": "FAIL: test_restore_terminalizes_pending_requests|FAIL: test_restore_tool_post_reconcile_terminalizes_pending_requests|FAIL: test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted"
+   "expect": "FAIL: CentralQueueLifecycle.test_restore_terminalizes_pending_requests|FAIL: CentralQueueLifecycle.test_restore_tool_post_reconcile_terminalizes_pending_requests|FAIL: RemoteServiceDistributedAtomicity.test_runtime_activation_failure_is_pending_not_hard_failure_and_is_promoted"
   },
   {
    "id": "IA-07",
@@ -51,7 +51,7 @@
      "CentralQueueLifecycle.test_rollback_no_change_reports_pending_requests"
     ]
    },
-   "expect": "FAIL: test_rollback_no_change_reports_pending_requests"
+   "expect": "FAIL: CentralQueueLifecycle.test_rollback_no_change_reports_pending_requests"
   },
   {
    "id": "IA-01/02/03/26",
@@ -79,7 +79,7 @@
      "ClaimRevalidation.test_queued_job_with_unparseable_deadline_is_not_claimed"
     ]
    },
-   "expect": "FAIL: test_still_authorized_job_is_claimed|FAIL: test_removed_rule_stops_a_queued_job|FAIL: test_disabled_rule_stops_a_queued_job|FAIL: test_disabled_ai_identity_stops_a_queued_job|FAIL: test_denial_reason_is_recorded_on_the_job|FAIL: test_already_running_job_is_not_touched_by_a_later_revocation|FAIL: test_lapsed_temporary_path_rule_is_not_rescued_by_a_permanent_rule_for_another_path|FAIL: test_permanent_rule_for_the_same_path_keeps_the_job_admissible|FAIL: test_blank_stored_expiry_is_expired|FAIL: test_null_stored_expiry_is_permanent|FAIL: test_blank_expiry_rule_does_not_authorize|FAIL: test_blank_expiry_is_reported_as_invalid_not_permanent|FAIL: test_control_plane_treats_unparseable_deadline_as_passed|FAIL: test_agent_treats_unparseable_deadline_as_passed|FAIL: test_queued_job_with_unparseable_deadline_is_not_claimed"
+   "expect": "FAIL: ClaimRevalidation.test_blank_stored_expiry_is_expired|FAIL: ClaimRevalidation.test_blank_expiry_rule_does_not_authorize|FAIL: ClaimRevalidation.test_blank_expiry_is_reported_as_invalid_not_permanent|FAIL: ClaimRevalidation.test_control_plane_treats_unparseable_deadline_as_passed|FAIL: ClaimRevalidation.test_agent_treats_unparseable_deadline_as_passed"
   },
   {
    "id": "IA-25/27/35",
@@ -109,14 +109,13 @@
      "ServerLocalExecutorTests.test_write_empty_text_still_creates_an_empty_file"
     ]
    },
-   "expect": "FAIL: test_read_regular_single_link_file_still_works|FAIL: test_read_denies_in_scope_hardlink_to_out_of_scope_file|FAIL: test_read_does_not_block_when_a_fifo_replaces_the_file|FAIL: test_rejected_write_leaves_existing_child_untouched|FAIL: test_rejected_write_creates_no_file_or_directory|FAIL: test_write_through_symlinked_parent_creates_nothing|FAIL: test_write_inside_scope_still_works_and_overwrites_single_link_file|FAIL: test_write_denies_multiply_linked_destination|FAIL: test_write_content_must_be_text_or_bytes|FAIL: test_write_accepts_text_and_valid_base64_and_empty_text|FAIL: test_write_rejects_malformed_base64|FAIL: test_read_denies_hardlink_to_file_outside_the_root|FAIL: test_read_single_link_file_still_works|FAIL: test_read_fifo_is_denied_without_blocking|FAIL: test_write_over_fifo_is_denied_without_blocking|FAIL: test_write_content_must_be_text|FAIL: test_write_empty_text_still_creates_an_empty_file"
+   "expect": "FAIL: AgentFileExecutorTests.test_read_denies_in_scope_hardlink_to_out_of_scope_file|FAIL: AgentFileExecutorTests.test_read_does_not_block_when_a_fifo_replaces_the_file|FAIL: AgentFileExecutorTests.test_rejected_write_leaves_existing_child_untouched|FAIL: AgentFileExecutorTests.test_write_denies_multiply_linked_destination|FAIL: AgentFileExecutorTests.test_write_content_must_be_text_or_bytes|FAIL: ServerLocalExecutorTests.test_read_denies_hardlink_to_file_outside_the_root|FAIL: ServerLocalExecutorTests.test_read_fifo_is_denied_without_blocking|FAIL: ServerLocalExecutorTests.test_write_over_fifo_is_denied_without_blocking|FAIL: ServerLocalExecutorTests.test_write_content_must_be_text"
   },
   {
    "id": "IA-14/15",
    "fix": "d7cd51c37e2e80288f2ff32d7e53aecd34220eca",
    "class": "C1",
    "tests": [
-    "tests/test-frontend-proxy.py",
     "tests/test-v24-mgmt-response-integrity.py"
    ],
    "selectors": {
@@ -135,7 +134,7 @@
      "ResponseIntegrity.test_server_rejects_request_before_any_mutation_when_client_has_no_response_key"
     ]
    },
-   "expect": "FAIL: test_missing_key_fails_closed|FAIL: test_empty_key_fails_closed|FAIL: test_unreadable_key_fails_closed|FAIL: test_unsigned_response_fails_even_with_a_key|FAIL: test_hermetic_fixture_without_key_still_works_when_test_root_is_set|FAIL: test_valid_signed_response_bound_to_this_request_is_accepted|FAIL: test_response_for_a_different_request_is_rejected|FAIL: test_signed_response_without_request_binding_is_rejected|FAIL: test_tampered_body_is_rejected|FAIL: test_server_binds_response_to_the_authenticated_request_nonce|FAIL: test_server_refuses_to_answer_unsigned_when_client_has_no_response_key|FAIL: test_server_rejects_request_before_any_mutation_when_client_has_no_response_key"
+   "expect": "FAIL: ResponseIntegrity.test_server_refuses_to_answer_unsigned_when_client_has_no_response_key|FAIL: ResponseIntegrity.test_server_rejects_request_before_any_mutation_when_client_has_no_response_key"
   },
   {
    "id": "IA-28",
@@ -155,7 +154,7 @@
      "PeerReauthTests.test_session_without_connected_peer_fails_closed"
     ]
    },
-   "expect": "FAIL: test_runtime_revokes_when_connected_peer_loses_authorization|FAIL: test_runtime_keeps_session_while_connected_peer_stays_authorized|FAIL: test_runtime_reauthorizes_only_the_connected_peer|FAIL: test_ipv6_peer_is_compared_in_compressed_form|FAIL: test_gateway_revokes_when_connected_peer_loses_authorization|FAIL: test_gateway_keeps_session_while_connected_peer_stays_authorized|FAIL: test_session_without_connected_peer_fails_closed"
+   "expect": "FAIL: PeerReauthTests.test_runtime_revokes_when_connected_peer_loses_authorization|FAIL: PeerReauthTests.test_runtime_reauthorizes_only_the_connected_peer|FAIL: PeerReauthTests.test_gateway_revokes_when_connected_peer_loses_authorization|FAIL: PeerReauthTests.test_session_without_connected_peer_fails_closed"
   },
   {
    "id": "IA-24",
@@ -178,7 +177,7 @@
      "AdmittedSessionExpiry.test_session_reauthorization_asks_for_admitted_evaluation"
     ]
    },
-   "expect": "FAIL: test_fixed_tcp_admitted_session_survives_rule_expiry|FAIL: test_new_admission_is_denied_after_the_rule_expired|FAIL: test_admitted_session_survives_expiry|FAIL: test_admitted_reauthorization_does_not_audit_a_lapsed_denial|FAIL: test_explicit_disable_revokes_an_admitted_session|FAIL: test_explicit_destination_change_revokes_an_admitted_session|FAIL: test_session_reauthorization_asks_for_admitted_evaluation"
+   "expect": "FAIL: SQLiteFixedTcpRuntimeTests.test_fixed_tcp_admitted_session_survives_rule_expiry|FAIL: AdmittedSessionExpiry.test_session_reauthorization_asks_for_admitted_evaluation"
   },
   {
    "id": "IA-29/36",
@@ -224,7 +223,7 @@
      "ProjectionRefreshAtomicity.test_managed_host_address_update_rolls_back_when_refresh_fails"
     ]
    },
-   "expect": "FAIL: test_service_object_update_rolls_back_when_publication_refresh_fails|FAIL: test_service_object_update_succeeds_and_refreshes_publication|FAIL: test_network_object_value_change_rolls_back_when_refresh_fails|FAIL: test_managed_host_address_update_rolls_back_when_refresh_fails"
+   "expect": "FAIL: ProjectionRefreshAtomicity.test_service_object_update_rolls_back_when_publication_refresh_fails|FAIL: ProjectionRefreshAtomicity.test_network_object_value_change_rolls_back_when_refresh_fails|FAIL: ProjectionRefreshAtomicity.test_managed_host_address_update_rolls_back_when_refresh_fails"
   },
   {
    "id": "IA-32",
@@ -241,7 +240,7 @@
      "SupportBundleLogSanitation.test_shared_redact_covers_doctor_output"
     ]
    },
-   "expect": "FAIL: test_no_marker_survives_in_staged_log|FAIL: test_non_secret_context_is_preserved|FAIL: test_journal_text_goes_through_the_same_sanitation|FAIL: test_shared_redact_covers_doctor_output"
+   "expect": "FAIL: SupportBundleLogSanitation.test_no_marker_survives_in_staged_log|FAIL: SupportBundleLogSanitation.test_journal_text_goes_through_the_same_sanitation|FAIL: SupportBundleLogSanitation.test_shared_redact_covers_doctor_output"
   },
   {
    "id": "IA-24b",
@@ -264,7 +263,7 @@
      "PkiKeyPairing.test_mismatch_is_refused_even_when_san_change_would_reissue"
     ]
    },
-   "expect": "FAIL: test_matching_pki_is_reused|FAIL: test_server_key_from_another_pair_is_refused_and_files_are_kept|FAIL: test_ca_key_from_another_pair_is_refused_and_files_are_kept|FAIL: test_mismatch_is_refused_even_when_san_change_would_reissue"
+   "expect": "FAIL: PkiKeyPairing.test_server_key_from_another_pair_is_refused_and_files_are_kept|FAIL: PkiKeyPairing.test_ca_key_from_another_pair_is_refused_and_files_are_kept|FAIL: PkiKeyPairing.test_mismatch_is_refused_even_when_san_change_would_reissue"
   },
   {
    "id": "IA-33",
@@ -286,7 +285,7 @@
      "VerifierGate.test_gate_passes_complete_and_rejects_incomplete_inventory"
     ]
    },
-   "expect": "FAIL: test_every_locked_native_crate_is_inventoried_with_its_checksum|FAIL: test_native_dependency_edges_come_from_the_lock_graph|FAIL: test_runtime_os_requirements_are_inventoried_from_the_installer|FAIL: test_pinned_build_toolchain_is_a_build_scoped_dependency|FAIL: test_frp_release_pin_is_still_inventoried|FAIL: test_new_locked_crate_appears_without_generator_changes|FAIL: test_unparsable_declaration_fails_closed|FAIL: test_verifier_reports_a_missing_dependency|FAIL: test_gate_passes_complete_and_rejects_incomplete_inventory"
+   "expect": "FAIL: SbomDependencyInventory.test_every_locked_native_crate_is_inventoried_with_its_checksum|FAIL: SbomDependencyInventory.test_native_dependency_edges_come_from_the_lock_graph|FAIL: SbomDependencyInventory.test_runtime_os_requirements_are_inventoried_from_the_installer|FAIL: VerifierGate.test_gate_passes_complete_and_rejects_incomplete_inventory"
   },
   {
    "id": "IA-34",
@@ -318,7 +317,8 @@
      "RestartClosureTests.test_any_helper_changed_detects_a_changed_helper_only"
     ]
    },
-   "expect": "FAIL: test_allocator_restarts_for_its_whole_import_closure|FAIL: test_access_plugin_restarts_for_its_whole_import_closure|FAIL: test_egress_gateway_restarts_for_its_whole_import_closure|FAIL: test_tcp_egress_restarts_for_its_whole_import_closure|FAIL: test_mcp_bridge_restarts_for_its_whole_import_closure|FAIL: test_named_audit_gaps_are_restart_triggers|FAIL: test_update_flow_restarts_each_service_from_its_list|FAIL: test_any_helper_changed_detects_a_changed_helper_only"
+   "expect": "FAIL: RestartClosureTests.test_allocator_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_access_plugin_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_egress_gateway_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_tcp_egress_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_mcp_bridge_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_named_audit_gaps_are_restart_triggers|FAIL: RestartClosureTests.test_update_flow_restarts_each_service_from_its_list",
+   "note": "test_any_helper_changed_detects_a_changed_helper_only runs, but it is no evidence: the function that it calls came with the fix, so the defective commit answers command not found."
   },
   {
    "id": "IA-10",
@@ -336,7 +336,7 @@
      "RemoteServiceDistributedAtomicity.test_started_receipt_with_a_different_local_definition_is_interrupted"
     ]
    },
-   "expect": "FAIL: test_started_receipt_with_set_effect_in_place_is_not_reported_interrupted|FAIL: test_started_receipt_with_delete_effect_in_place_is_reported_applied|FAIL: test_started_receipt_without_effect_is_still_interrupted_and_not_retried|FAIL: test_started_receipt_with_a_different_local_definition_is_interrupted"
+   "expect": "FAIL: RemoteServiceDistributedAtomicity.test_started_receipt_with_set_effect_in_place_is_not_reported_interrupted|FAIL: RemoteServiceDistributedAtomicity.test_started_receipt_with_delete_effect_in_place_is_reported_applied"
   },
   {
    "id": "F-01/03/04/05/08",
@@ -352,7 +352,7 @@
      "WizardDraftFidelity.test_new_rule_still_defaults_to_enabled",
      "WizardDraftFidelity.test_abandoned_inline_object_is_not_committed",
      "WizardDraftFidelity.test_inline_object_that_stays_selected_is_still_created",
-     "WizardDraftFidelity.test_expiry_is_an_optional_field_in_the_edit_path_only",
+     "WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing",
      "WizardDraftFidelity.test_existing_expiry_is_kept_on_enter_and_cleared_by_never",
      "WizardDraftFidelity.test_invalid_expiry_stays_on_the_step_and_changes_nothing",
      "WizardDraftFidelity.test_inline_service_object_never_replaces_an_existing_definition",
@@ -360,7 +360,7 @@
      "WizardDraftFidelity.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
     ]
    },
-   "expect": "FAIL: test_enter_at_enabled_keeps_a_disabled_rule_disabled|FAIL: test_edit_after_choosing_no_keeps_the_disabled_draft|FAIL: test_new_rule_still_defaults_to_enabled|FAIL: test_abandoned_inline_object_is_not_committed|FAIL: test_inline_object_that_stays_selected_is_still_created|FAIL: test_expiry_is_an_optional_field_in_the_edit_path_only|FAIL: test_existing_expiry_is_kept_on_enter_and_cleared_by_never|FAIL: test_invalid_expiry_stays_on_the_step_and_changes_nothing|FAIL: test_inline_service_object_never_replaces_an_existing_definition|FAIL: test_inline_network_object_never_replaces_an_existing_definition|FAIL: test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
+   "expect": "FAIL: WizardDraftFidelity.test_enter_at_enabled_keeps_a_disabled_rule_disabled|FAIL: WizardDraftFidelity.test_abandoned_inline_object_is_not_committed|FAIL: WizardDraftFidelity.test_inline_object_that_stays_selected_is_still_created|FAIL: WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing|FAIL: WizardDraftFidelity.test_existing_expiry_is_kept_on_enter_and_cleared_by_never|FAIL: WizardDraftFidelity.test_invalid_expiry_stays_on_the_step_and_changes_nothing|FAIL: WizardDraftFidelity.test_inline_service_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity.test_inline_network_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
   },
   {
    "id": "F-06",
@@ -384,7 +384,7 @@
    "class": "C2",
    "expect": "ASSERT: rollback removes the engine file that did not exist before",
    "tests": [
-    "tests/windows/test-update-rollback.ps1"
+    "tests/retro/f14-absent-engine.ps1"
    ]
   },
   {
@@ -417,7 +417,7 @@
      "AiJobSafetyTests.test_claim_token_and_attempt_use_constant_time_compare"
     ]
    },
-   "expect": "FAIL: test_claim_token_and_attempt_use_constant_time_compare"
+   "expect": "FAIL: AiJobSafetyTests.test_claim_token_and_attempt_use_constant_time_compare"
   },
   {
    "id": "IA-11",
@@ -431,7 +431,7 @@
      "RemoteServiceDistributedAtomicity.test_failed_request_explanation_names_cause_and_existing_service"
     ]
    },
-   "expect": "FAIL: test_failed_request_explanation_names_cause_and_existing_service"
+   "expect": "FAIL: RemoteServiceDistributedAtomicity.test_failed_request_explanation_names_cause_and_existing_service"
   },
   {
    "id": "IA-13",
@@ -452,7 +452,7 @@
      "ManagedRemoteServiceWizardTests.test_inline_create_and_request_are_one_revision"
     ]
    },
-   "expect": "FAIL: test_missing_tcp_service_object_is_created_inline_and_queued|FAIL: test_no_tcp_service_object_at_all_still_offers_inline_create|FAIL: test_service_choice_offers_inline_create_and_never_udp|FAIL: test_inline_type_choice_excludes_udp|FAIL: test_inline_create_refuses_existing_name|FAIL: test_cancel_after_inline_create_leaves_no_object_and_no_request|FAIL: test_failed_queue_does_not_leave_the_inline_service_object|FAIL: test_inline_create_and_request_are_one_revision"
+   "expect": "FAIL: ManagedRemoteServiceWizardTests.test_service_choice_offers_inline_create_and_never_udp|FAIL: ManagedRemoteServiceWizardTests.test_inline_create_refuses_existing_name"
   },
   {
    "id": "F-02/07/09",
@@ -465,7 +465,7 @@
    ],
    "selectors": {
     "tests/test-v24-ux06-wizard-expiry.py": [
-     "WizardExpiryReview.test_edit_asks_the_optional_expires_field_only_for_a_rule_that_has_an_expiry"
+     "WizardExpiryReview.test_every_rule_is_asked_for_its_expiry_once"
     ],
     "tests/test-v24-wizard-group-and-noop.py": [
      "NetworkGroupWizardOffersObjectsOnly.test_network_group_wizard_does_not_offer_network_group_creation",
@@ -490,7 +490,7 @@
      "GenericServiceGroupWizardStillOffersUdp.test_service_group_wizard_members_include_udp"
     ]
    },
-   "expect": "FAIL: test_edit_asks_the_optional_expires_field_only_for_a_rule_that_has_an_expiry|FAIL: test_network_group_wizard_does_not_offer_network_group_creation|FAIL: test_rule_selectors_still_offer_inline_network_group_creation|FAIL: test_unchanged_network_object|FAIL: test_changed_network_object_is_one_revision|FAIL: test_unchanged_network_group|FAIL: test_changed_network_group_is_one_revision|FAIL: test_unchanged_service_group|FAIL: test_changed_service_group_is_one_revision|FAIL: test_unchanged_permission_group|FAIL: test_changed_permission_group_is_one_revision|FAIL: test_new_group_with_inline_object_is_still_one_revision|FAIL: test_udp_service_object_is_not_offered|FAIL: test_service_group_with_any_udp_member_is_not_offered|FAIL: test_inline_service_object_type_choice_is_tcp_or_fixed_tcp|FAIL: test_inline_service_group_members_are_supported_only|FAIL: test_local_udp_service_object_is_not_offered|FAIL: test_server_catalog_type_wins_over_local_type|FAIL: test_service_group_wizard_members_include_udp"
+   "expect": "FAIL: NetworkGroupWizardOffersObjectsOnly.test_network_group_wizard_does_not_offer_network_group_creation|FAIL: UnchangedApplyWritesNoRevision.test_changed_network_object_is_one_revision|FAIL: UnchangedApplyWritesNoRevision.test_unchanged_network_group|FAIL: UnchangedApplyWritesNoRevision.test_unchanged_service_group|FAIL: UnchangedApplyWritesNoRevision.test_unchanged_permission_group|FAIL: AccessRuleServiceChoices.test_udp_service_object_is_not_offered|FAIL: AccessRuleServiceChoices.test_service_group_with_any_udp_member_is_not_offered|FAIL: AccessRuleServiceChoices.test_inline_service_object_type_choice_is_tcp_or_fixed_tcp|FAIL: AccessRuleServiceChoices.test_inline_service_group_members_are_supported_only|FAIL: AgentRemoteServiceChoices.test_local_udp_service_object_is_not_offered|FAIL: AgentRemoteServiceChoices.test_server_catalog_type_wins_over_local_type"
   },
   {
    "id": "F-17/18",
@@ -499,7 +499,7 @@
    "tests": [
     "tests/test-batch-transaction-ownership.py"
    ],
-   "expect": "FAIL: test_failure_inside_batch_leaves_nothing_behind|FAIL: test_failure_after_a_nested_batch_rolls_back_the_nested_writes_too|FAIL: test_configuration_change_in_a_batch_records_one_revision|FAIL: test_batch_without_configuration_change_records_no_revision|FAIL: test_batch_inside_an_outer_transaction_leaves_ownership_to_the_outer_scope|FAIL: test_mode_and_results_are_restored_after_a_failed_batch",
+   "expect": "FAIL: BatchTransactionOwnership.test_failure_inside_batch_leaves_nothing_behind|FAIL: BatchTransactionOwnership.test_failure_after_a_nested_batch_rolls_back_the_nested_writes_too|FAIL: BatchTransactionOwnership.test_configuration_change_in_a_batch_records_one_revision",
    "note": "batch() never owned a transaction: failed batch persisted, no Revision",
    "selectors": {
     "tests/test-batch-transaction-ownership.py": [
@@ -519,7 +519,7 @@
    "tests": [
     "tests/test-central-queue-operation-state.py"
    ],
-   "expect": "FAIL: test_acknowledge_is_not_a_configuration_revision|FAIL: test_cancel_of_undelivered_request_is_not_a_configuration_revision|FAIL: test_promotion_is_not_a_configuration_revision|FAIL: test_cancel_after_delivery_does_not_overwrite_a_request_the_agent_may_apply|FAIL: test_delivered_cancel_is_visible_to_the_agent_before_it_applies|FAIL: test_undelivered_request_is_not_marked_delivered_by_listing|FAIL: test_superseded_activation_pending_rows_do_not_starve_promotion|FAIL: test_receipt_for_a_request_that_is_no_longer_pending_reports_its_disposition|FAIL: test_recorded_receipt_reports_recorded|FAIL: test_receipt_for_an_unknown_request_is_still_refused|FAIL: test_legal_edge_updates_exactly_one_row|FAIL: test_edge_that_is_not_in_the_table_is_refused_before_writing|FAIL: test_lost_race_is_an_error_not_a_silent_no_op",
+   "expect": "FAIL: CentralQueueOperationState.test_acknowledge_is_not_a_configuration_revision|FAIL: CentralQueueOperationState.test_cancel_of_undelivered_request_is_not_a_configuration_revision|FAIL: CentralQueueOperationState.test_promotion_is_not_a_configuration_revision|FAIL: CentralQueueOperationState.test_superseded_activation_pending_rows_do_not_starve_promotion",
    "note": "operation state kept apart from configuration; request cancel/ack race-safe (F-16/F-20)",
    "selectors": {
     "tests/test-central-queue-operation-state.py": [
@@ -561,7 +561,7 @@
    "tests": [
     "tests/test-central-queue-operation-state.py"
    ],
-   "expect": "FAIL: test_restore_terminalization_is_an_operation_not_a_configuration_change|FAIL: test_late_applied_receipt_after_restore_stays_history_and_never_flips_status|FAIL: test_repeated_late_receipt_is_not_recorded_twice",
+   "expect": "FAIL: CentralQueueOperationState.test_restore_terminalization_is_an_operation_not_a_configuration_change",
    "note": "Agent history is kept apart from the restored request state (O3)",
    "selectors": {
     "tests/test-central-queue-operation-state.py": [
@@ -578,7 +578,7 @@
    "tests": [
     "tests/test-v24-remote-service-distributed-atomicity.py"
    ],
-   "expect": "FAIL: test_applied_receipt_requires_current_server_runtime_verification",
+   "expect": "FAIL: RemoteServiceDistributedAtomicity.test_applied_receipt_requires_current_server_runtime_verification",
    "note": "APPLIED requires current runtime verification before Server acknowledgement",
    "selectors": {
     "tests/test-v24-remote-service-distributed-atomicity.py": [
@@ -593,7 +593,7 @@
    "tests": [
     "tests/test-central-queue-operation-state.py"
    ],
-   "expect": "FAIL: test_restore_terminalization_rolls_back_every_request_and_audit_on_failure|FAIL: test_restore_epoch_and_queue_retirement_share_one_transaction|FAIL: test_restore_fences_activation_pending_requests_from_later_promotion",
+   "expect": "FAIL: CentralQueueOperationState.test_restore_terminalization_rolls_back_every_request_and_audit_on_failure|FAIL: CentralQueueOperationState.test_restore_fences_activation_pending_requests_from_later_promotion",
    "note": "Restore epoch rotation and pending request retirement share one transaction",
    "selectors": {
     "tests/test-central-queue-operation-state.py": [
@@ -610,12 +610,906 @@
    "tests": [
     "tests/test-v24-remote-service-distributed-atomicity.py"
    ],
-   "expect": "FAIL: test_cancel_during_runtime_apply_preserves_committed_effect_and_result|FAIL: test_cancelled_receipt_cannot_claim_no_effect_after_server_publication",
+   "expect": "FAIL: RemoteServiceDistributedAtomicity.test_cancelled_receipt_cannot_claim_no_effect_after_server_publication",
    "note": "Cancellation after committed publication preserves effect and reports it accurately",
    "selectors": {
     "tests/test-v24-remote-service-distributed-atomicity.py": [
      "RemoteServiceDistributedAtomicity.test_cancel_during_runtime_apply_preserves_committed_effect_and_result",
      "RemoteServiceDistributedAtomicity.test_cancelled_receipt_cannot_claim_no_effect_after_server_publication"
+    ]
+   }
+  },
+  {
+   "id": "UAT-01-delete-list-names-the-move",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_service_that_is_being_moved_is_named_with_the_reason_it_cannot_be_deleted",
+   "note": "The delete list names a service that is being moved and why it cannot be deleted",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_service_that_is_being_moved_is_named_with_the_reason_it_cannot_be_deleted"
+    ]
+   }
+  },
+  {
+   "id": "UAT-02-name-held-by-an-enrollment",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-web-names.py"
+   ],
+   "expect": "FAIL: Reviewed.test_a_name_that_an_open_enrollment_holds_says_who_holds_it_and_how_to_free_it",
+   "note": "A name held by an unused enrollment says which one holds it and how to free it",
+   "selectors": {
+    "tests/test-web-names.py": [
+     "Reviewed.test_a_name_that_an_open_enrollment_holds_says_who_holds_it_and_how_to_free_it"
+    ]
+   }
+  },
+  {
+   "id": "UAT-03-selinux-web-relay",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-selinux-policy.py"
+   ],
+   "expect": "FAIL: Policy.test_nginx_may_connect_to_the_web_relay_and_to_no_other_program",
+   "note": "nginx may connect to the web relay under SELinux, and to nothing else",
+   "selectors": {
+    "tests/test-selinux-policy.py": [
+     "Policy.test_nginx_may_connect_to_the_web_relay_and_to_no_other_program"
+    ]
+   }
+  },
+  {
+   "id": "UAT-04-agent-status-count",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-v24-status-parity.py"
+   ],
+   "expect": "FAIL: StaleEndpointTruthTests.test_AGENT_STATUS_COUNTS_SERVICES_PUBLISHED_BY_HOSTNAME",
+   "note": "The Agent status counts services published by hostname",
+   "selectors": {
+    "tests/test-v24-status-parity.py": [
+     "StaleEndpointTruthTests.test_AGENT_STATUS_COUNTS_SERVICES_PUBLISHED_BY_HOSTNAME"
+    ]
+   }
+  },
+  {
+   "id": "UAT-05-restart-ends-no-ai-command",
+   "class": "C1",
+   "fix": "98db670a",
+   "tests": [
+    "tests/test-agent-attempts.py"
+   ],
+   "expect": "FAIL: ServerRestart.test_an_answer_of_the_frontend_alone_ends_no_running_job",
+   "note": "A gateway error while the management service restarts ends no running AI command",
+   "selectors": {
+    "tests/test-agent-attempts.py": [
+     "ServerRestart.test_an_answer_of_the_frontend_alone_ends_no_running_job",
+     "ServerRestart.test_every_answer_of_the_server_itself_still_counts"
+    ]
+   }
+  },
+  {
+   "id": "UAT-06-move-to-a-port-in-the-menu",
+   "class": "C1",
+   "fix": "d586a40c",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_move_from_a_hostname_to_a_port_does_what_the_menu_says",
+   "note": "The menu finishes and cancels a move to a Port as it says",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_move_from_a_hostname_to_a_port_does_what_the_menu_says"
+    ]
+   }
+  },
+  {
+   "id": "UAT-06b-menu-reviews-the-move-again",
+   "class": "C1",
+   "fix": "b4f94d77",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_move_that_changed_while_the_menu_was_open_is_reviewed_again",
+   "note": "The menu ends a move only in the state that it showed",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_move_that_changed_while_the_menu_was_open_is_reviewed_again"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A1-cancelled-review-opens-access",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_a_cancelled_review_opens_nothing_whatever_was_answered_before",
+   "note": "Cancelling the Review of a new service by hostname leaves Remote Access as it was, also when everyone was chosen before",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_a_cancelled_review_opens_nothing_whatever_was_answered_before"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A2-restore-impact-of-an-earlier-database",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-access-stop-and-bypass.py"
+   ],
+   "expect": "FAIL: StopAndBypass.test_a_restore_of_a_database_from_before_is_judged_by_what_it_will_mean",
+   "note": "A restore that will open Remote Access is announced as that",
+   "selectors": {
+    "tests/test-access-stop-and-bypass.py": [
+     "StopAndBypass.test_a_restore_of_a_database_from_before_is_judged_by_what_it_will_mean"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A3-rule-without-effect-says-so",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-access-stop-and-bypass.py"
+   ],
+   "expect": "FAIL: StopAndBypass.test_a_rule_that_does_not_decide_now_says_so",
+   "note": "A Rule saved while access is bypassed or stopped says that it does not decide",
+   "selectors": {
+    "tests/test-access-stop-and-bypass.py": [
+     "StopAndBypass.test_a_rule_that_does_not_decide_now_says_so"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A4-dead-host-during-a-move",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-web-move.py"
+   ],
+   "expect": "FAIL: Move.test_a_host_that_dies_while_it_opens_the_port_can_be_retired",
+   "note": "A host that will never answer can be removed",
+   "selectors": {
+    "tests/test-web-move.py": [
+     "Move.test_a_host_that_dies_while_it_opens_the_port_can_be_retired"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A7-rollback-says-what-access-becomes",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-software-rollback.py"
+   ],
+   "expect": "FAIL: SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes",
+   "note": "The pre-check of a software rollback names access that the earlier release opens",
+   "selectors": {
+    "tests/test-software-rollback.py": [
+     "SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B2-permission-aged-in-the-queue",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-v24-real-managed-host-executor.py"
+   ],
+   "expect": "FAIL: RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then",
+   "note": "A file operation does not run long after its permission was decided",
+   "selectors": {
+    "tests/test-v24-real-managed-host-executor.py": [
+     "RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B3-time-left-for-a-job",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-v24-ai-job-safety.py"
+   ],
+   "expect": "FAIL: AiJobSafetyTests.test_a_claim_says_how_much_of_its_time_is_left",
+   "note": "A host with another clock learns how much time a job has left",
+   "selectors": {
+    "tests/test-v24-ai-job-safety.py": [
+     "AiJobSafetyTests.test_a_claim_says_how_much_of_its_time_is_left"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B4-refused-start-keeps-the-request-id",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-mcp-server-full-control.py"
+   ],
+   "expect": "FAIL: FullControlBridgeAuthorizationTests.test_a_request_that_was_refused_before_its_start_can_be_repeated|FAIL: FullControlBridgeAuthorizationTests.test_the_limit_of_the_native_supervisor_is_known_as_not_started",
+   "note": "A command refused for lack of room can be repeated",
+   "selectors": {
+    "tests/test-mcp-server-full-control.py": [
+     "FullControlBridgeAuthorizationTests.test_a_request_that_was_refused_before_its_start_can_be_repeated",
+     "FullControlBridgeAuthorizationTests.test_the_limit_of_the_native_supervisor_is_known_as_not_started"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B5-unreadable-audit-record",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-durable-admin-records.py"
+   ],
+   "expect": "FAIL: Audit.test_a_record_that_is_too_large_or_damaged_blocks_no_other",
+   "note": "One unreadable waiting record does not stop the audit log",
+   "selectors": {
+    "tests/test-durable-admin-records.py": [
+     "Audit.test_a_record_that_is_too_large_or_damaged_blocks_no_other"
+    ]
+   }
+  },
+  {
+   "id": "AUD-C1-nginx-of-the-operator",
+   "class": "C1",
+   "fix": "70500605",
+   "tests": [
+    "tests/test-install-precautions.py"
+   ],
+   "expect": "FAIL: Precautions.test_a_package_that_could_not_be_added_is_not_ours_later",
+   "note": "A failed package step leaves no claim on nginx",
+   "selectors": {
+    "tests/test-install-precautions.py": [
+     "Precautions.test_a_package_that_could_not_be_added_is_not_ours_later"
+    ]
+   }
+  },
+  {
+   "id": "AUD-C2-mcp-service-after-a-cut-off-restore",
+   "class": "C1",
+   "fix": "70500605",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again",
+   "note": "A repeated restore starts what the interrupted one stopped",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B2b-a-held-claim-is-no-age",
+   "class": "C1",
+   "fix": "dfe30d46",
+   "tests": [
+    "tests/test-v24-real-managed-host-executor.py"
+   ],
+   "expect": "FAIL: RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then",
+   "note": "An idle host that asked early is not refused",
+   "selectors": {
+    "tests/test-v24-real-managed-host-executor.py": [
+     "RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then"
+    ]
+   }
+  },
+  {
+   "id": "AUD-C2b-mcp-service-cannot-undo-a-restore",
+   "class": "C1",
+   "fix": "dfe30d46",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again",
+   "note": "A service that did not run before cannot fail the restore",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A7b-rollback-names-bypassed-rules",
+   "class": "C1",
+   "fix": "dfe30d46",
+   "tests": [
+    "tests/test-software-rollback.py"
+   ],
+   "expect": "FAIL: SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes",
+   "note": "Bypassed Rules decide again after the rollback",
+   "selectors": {
+    "tests/test-software-rollback.py": [
+     "SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-port-in-use",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-install-deployment-mode.py"
+   ],
+   "expect": "FAIL: DeploymentMode.test_without_a_terminal_the_installation_stops_before_it_changes_anything",
+   "note": "A new Server says who uses a Port before it changes anything",
+   "selectors": {
+    "tests/test-install-deployment-mode.py": [
+     "DeploymentMode.test_without_a_terminal_the_installation_stops_before_it_changes_anything"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-terms",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-product-terms.py"
+   ],
+   "expect": "FAIL: ProductTerms.test_no_message_help_or_example_says_frp_for_a_part_of_the_product",
+   "note": "Messages use the names of the product",
+   "selectors": {
+    "tests/test-product-terms.py": [
+     "ProductTerms.test_no_message_help_or_example_says_frp_for_a_part_of_the_product"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-earlier-command",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: Enrollment.test_a_host_with_an_unused_command_can_get_a_new_one_in_its_place",
+   "note": "An unused enrollment command can be issued again",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "Enrollment.test_a_host_with_an_unused_command_can_get_a_new_one_in_its_place"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-one-ca",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: Enrollment.test_a_ca_is_stored_once_and_every_later_service_uses_it_without_a_question",
+   "note": "A CA is stored once and used for new services",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "Enrollment.test_a_ca_is_stored_once_and_every_later_service_uses_it_without_a_question"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-access-scope",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_the_review_of_an_enrollment_says_what_becomes_of_the_policy",
+   "note": "The Review says what Apply does to the policy of the whole Server",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_the_review_of_an_enrollment_says_what_becomes_of_the_policy"
+    ]
+   }
+  },
+  {
+   "id": "UAT-12-approval-in-the-installation",
+   "class": "C1",
+   "fix": "4bbbebac",
+   "tests": [
+    "tests/test-agent-install-approval.py"
+   ],
+   "expect": "FAIL: AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands",
+   "note": "The installation asked for the account while it held its lock; below sudo-rs the enrollment never ended. Since the owner decision of 2027-01-02 an installation asks nothing about AI commands at all",
+   "selectors": {
+    "tests/test-agent-install-approval.py": [
+     "AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands"
+    ]
+   }
+  },
+  {
+   "id": "UAT-12-lock-while-the-question-waits",
+   "class": "C1",
+   "fix": "4bbbebac",
+   "tests": [
+    "tests/test-agent-install-approval.py"
+   ],
+   "expect": "FAIL: AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands",
+   "note": "The lock is free before a person is asked. Since the owner decision of 2027-01-02 an installation asks nothing about AI commands at all",
+   "selectors": {
+    "tests/test-agent-install-approval.py": [
+     "AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands"
+    ]
+   }
+  },
+  {
+   "id": "UAT-12-proxy-login-beside-sudo",
+   "class": "C1",
+   "fix": "a4bdaf38",
+   "tests": [
+    "tests/test-zero-touch-customer-proxy.py"
+   ],
+   "expect": "FAIL: ProxyLogin.test_sudo_starts_only_after_curl_has_asked_for_the_password",
+   "note": "the help for a proxy that wants a login prints a line that asks for the password before sudo starts; before the fix there was no such line",
+   "selectors": {
+    "tests/test-zero-touch-customer-proxy.py": [
+     "ProxyLogin.test_sudo_starts_only_after_curl_has_asked_for_the_password"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-enrollment-asks-for-the-whole-server",
+   "class": "C1",
+   "fix": "2c358db0",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_an_enrollment_asks_nothing_about_the_whole_server_and_says_that_nobody_gets_in",
+   "note": "an enrollment offers no answer that opens every host, and says that the new host is blocked",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_an_enrollment_asks_nothing_about_the_whole_server_and_says_that_nobody_gets_in"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-verified-although-browsers-warn",
+   "class": "C1",
+   "fix": "2c358db0",
+   "tests": [
+    "tests/test-operator-guidance-uat13.py"
+   ],
+   "expect": "FAIL: Connecting.test_verified_from_outside_says_when_browsers_warn",
+   "note": "a name with a private certificate is not reported without the warning that visitors get",
+   "selectors": {
+    "tests/test-operator-guidance-uat13.py": [
+     "Connecting.test_verified_from_outside_says_when_browsers_warn"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-intended-state-as-warning",
+   "class": "C1",
+   "fix": "2c358db0",
+   "tests": [
+    "tests/test-operator-guidance-uat13.py"
+   ],
+   "expect": "FAIL: Diagnostics.test_server_execution_that_is_off_is_a_choice_and_no_warning",
+   "note": "AI execution on the Server that was never turned on is no warning",
+   "selectors": {
+    "tests/test-operator-guidance-uat13.py": [
+     "Diagnostics.test_server_execution_that_is_off_is_a_choice_and_no_warning"
+    ]
+   }
+  },
+  {
+   "id": "UAT-14-ssh-refusal-explained-only-on-the-agent",
+   "class": "C1",
+   "fix": "00040c8e",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_the_lists_of_the_server_say_who_refuses_an_ssh_login",
+   "note": "The lists of the Server say that Permission denied is the answer of the target machine",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_the_lists_of_the_server_say_who_refuses_an_ssh_login"
+    ]
+   }
+  },
+  {
+   "id": "UAT-14-stored-setting-reported-as-an-error",
+   "class": "C1",
+   "fix": "00040c8e",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: Names.test_a_setting_that_was_stored_is_not_reported_as_an_error",
+   "note": "A failed look at DNS and certificates is no failure of the setting that was stored before it",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "Names.test_a_setting_that_was_stored_is_not_reported_as_an_error"
+    ]
+   }
+  },
+  {
+   "id": "UAT-15-refused-service-names-no-usable-command",
+   "class": "C1",
+   "fix": "5cdc37da",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_service_that_exists_is_named_with_a_command_that_can_be_pasted",
+   "note": "The refusal of a duplicate Remote Service names the host as the operator does, with sudo drlink",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_service_that_exists_is_named_with_a_command_that_can_be_pasted"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-wrong-machine-named-for-the-login",
+   "class": "C1",
+   "fix": "08bd0ae3",
+   "note": "The end of an enrollment names the machine that an SSH service leads to",
+   "waiver": "Owner decision 2027-01-02: the end of an enrollment shows state, addresses and the commands to stop and remove the Agent, and no longer explains who refuses a login. The verifier went with that text; docs/TROUBLESHOOTING.md and the lists of the Server explain it (tests/test-guided-server-setup.py, ManagedHost.test_the_lists_of_the_server_say_who_refuses_an_ssh_login)."
+  },
+  {
+   "id": "UAT-17-command-inside-the-menu",
+   "class": "C1",
+   "fix": "42b9016f",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: Names.test_a_menu_names_its_own_items_and_says_plainly_what_there_is",
+   "note": "A menu names the next step by its own items and says plainly which certificate there is",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "Names.test_a_menu_names_its_own_items_and_says_plainly_what_there_is"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-expiry-not-asked",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing",
+   "note": "A new access rule was stored as permanent without a word",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-finished-move-asked-again",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_finished_move_is_not_asked_for_again",
+   "note": "The move menu ended in an ERROR when nothing was left to move",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_finished_move_is_not_asked_for_again"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-groups-step-without-an-end",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_the_groups_step_ends_in_the_menu_of_the_host",
+   "note": "Only 0 Back led out of the groups step after a group was chosen",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_the_groups_step_ends_in_the_menu_of_the_host"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-installation-explains-errors-that-did-not-happen",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-agent-install-approval.py"
+   ],
+   "expect": "FAIL: TheCompletionScreen.test_the_whole_screen",
+   "note": "The end of an installation explained logins and local approvals at length",
+   "selectors": {
+    "tests/test-agent-install-approval.py": [
+     "TheCompletionScreen.test_the_whole_screen"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-approval-on-each-host",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-v24-real-managed-host-executor.py"
+   ],
+   "expect": "FAIL: RealManagedHostExecutorTests.test_uei_refusal_names_the_owner_steps_only_to_an_identity_of_this_host",
+   "note": "The refusal sent the owner to the terminal of each host",
+   "selectors": {
+    "tests/test-v24-real-managed-host-executor.py": [
+     "RealManagedHostExecutorTests.test_uei_refusal_names_the_owner_steps_only_to_an_identity_of_this_host"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-oauth-names-an-earlier-address",
+   "class": "C1",
+   "fix": "f881a3bf",
+   "tests": [
+    "tests/test-umcp-rust-server.py"
+   ],
+   "expect": "FAIL: RustNativeMcpE2E.test_a_changed_public_address_reaches_every_oauth_answer",
+   "note": "The MCP service kept the public address it was started with, so the 401 challenge sent a new client to an address with a private certificate. The fix is the commit of the binaries; source 49d98697",
+   "selectors": {
+    "tests/test-umcp-rust-server.py": [
+     "RustNativeMcpE2E.test_a_changed_public_address_reaches_every_oauth_answer"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-internal-identity-in-the-list",
+   "class": "C1",
+   "fix": "c519f392",
+   "tests": [
+    "tests/test-oauth-approval-failure-guidance.py"
+   ],
+   "expect": "FAIL: OAuthApprovalFailureGuidance.test_the_internal_owner_of_new_requests_is_no_identity_of_the_operator",
+   "note": "show ai-identities listed the internal owner of unapproved OAuth requests",
+   "selectors": {
+    "tests/test-oauth-approval-failure-guidance.py": [
+     "OAuthApprovalFailureGuidance.test_the_internal_owner_of_new_requests_is_no_identity_of_the_operator"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-used-identity-cannot-be-deleted",
+   "class": "C1",
+   "fix": "8479dd42",
+   "tests": [
+    "tests/test-ai-access-records.py"
+   ],
+   "expect": "FAIL: Records.test_an_identity_that_was_used_can_be_deleted_and_its_record_stays",
+   "note": "The AI Access Log referred to the identity and blocked its deletion for good",
+   "selectors": {
+    "tests/test-ai-access-records.py": [
+     "Records.test_an_identity_that_was_used_can_be_deleted_and_its_record_stays"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-internet-rule-says-remote-access",
+   "class": "C1",
+   "fix": "8919312d",
+   "tests": [
+    "tests/test-remote-access-identity.py"
+   ],
+   "expect": "FAIL: IdentityTests.test_saving_one_host_from_a_shared_address_is_refused",
+   "note": "The Wizard of an Internet Access Rule explained its refusal with the words of Remote Access",
+   "selectors": {
+    "tests/test-remote-access-identity.py": [
+     "IdentityTests.test_saving_one_host_from_a_shared_address_is_refused"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-expires-twice",
+   "class": "C1",
+   "fix": "8919312d",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_an_edit_shows_the_present_end_and_keeps_the_choice_through_the_review",
+   "note": "The present end of a Rule was shown as: expires expires",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_an_edit_shows_the_present_end_and_keeps_the_choice_through_the_review"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-after-without-the-end",
+   "class": "C1",
+   "fix": "514fd0dd",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_the_review_of_an_edit_shows_a_change_of_the_end_only",
+   "note": "The Review of an edit that changed only the end of a Rule showed an empty After",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_the_review_of_an_edit_shows_a_change_of_the_end_only"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-prolonging-asks-for-ever",
+   "class": "C1",
+   "fix": "5a2fd6e0",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question",
+   "note": "The question after the Review of a longer Rule came back for ever, because the end was counted anew each time",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-ai-rule-with-an-end-cannot-be-edited",
+   "class": "C1",
+   "fix": "5a2fd6e0",
+   "tests": [
+    "tests/test-guided-ai-access.py"
+   ],
+   "expect": "FAIL: Flow.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question",
+   "note": "The AI Access Wizard failed at the Review of every Rule that has an end",
+   "selectors": {
+    "tests/test-guided-ai-access.py": [
+     "Flow.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-rule-review-speaks-of-all-access",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_the_review_speaks_of_this_rule_and_not_of_all_access",
+   "note": "The Review of a Rule told the effect of the whole policy as if it were the effect of this Rule",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_the_review_speaks_of_this_rule_and_not_of_all_access"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-internet-stop-called-remote",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_a_stopped_internet_access_is_not_called_remote",
+   "note": "The Review of an Internet Access Rule spoke of remote connections while Internet Access was stopped",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_a_stopped_internet_access_is_not_called_remote"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-service-with-a-rule-gets-another",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_a_service_with_a_rule_offers_that_rule_before_a_new_one",
+   "note": "Who may connect offered only a new Rule for a service that has one, and its name was then refused",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_a_service_with_a_rule_offers_that_rule_before_a_new_one"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-guided-test-names-the-server-wrong",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-frpctl-guided-test-explain.py"
+   ],
+   "expect": "FAIL: GuidedTestExplain.test_the_server_is_tested_by_the_name_that_rules_know",
+   "note": "Test / Explain of the menu tested the Server under a name that no AI Access Rule knows",
+   "selectors": {
+    "tests/test-frpctl-guided-test-explain.py": [
+     "GuidedTestExplain.test_the_server_is_tested_by_the_name_that_rules_know"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-guided-test-without-a-path",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-frpctl-guided-test-explain.py"
+   ],
+   "expect": "FAIL: GuidedTestExplain.test_a_file_permission_is_tested_with_a_path",
+   "note": "Test / Explain of the menu never asked for the path of a file permission",
+   "selectors": {
+    "tests/test-frpctl-guided-test-explain.py": [
+     "GuidedTestExplain.test_a_file_permission_is_tested_with_a_path"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-agent-configure-starts-a-form",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-central-execution-accounts.py"
+   ],
+   "expect": "FAIL: Screens.test_configure_on_the_host_only_ever_lifts_its_own_stop",
+   "note": "system execution configure on an Agent asked for accounts that only the Server approves",
+   "selectors": {
+    "tests/test-central-execution-accounts.py": [
+     "Screens.test_configure_on_the_host_only_ever_lifts_its_own_stop"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-help-example-is-refused",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-central-execution-accounts.py"
+   ],
+   "expect": "FAIL: Screens.test_the_example_of_the_help_is_carried_out",
+   "note": "The AI Access example of the Help made a Rule without account and path, which then refuses every call",
+   "selectors": {
+    "tests/test-central-execution-accounts.py": [
+     "Screens.test_the_example_of_the_help_is_carried_out"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-rule-names-have-no-tab",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-frpctl-completion-inventory.py"
+   ],
+   "expect": "FAIL: CompletionInventoryTests.test_a_rule_is_found_by_its_name_on_every_policy",
+   "note": "Tab offered no Rule after show remote-access and show internet-access",
+   "selectors": {
+    "tests/test-frpctl-completion-inventory.py": [
+     "CompletionInventoryTests.test_a_rule_is_found_by_its_name_on_every_policy"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-enrollment-menus-offer-everything",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: SourcedMenu.test_an_enrollment_action_offers_only_what_it_is_about",
+   "note": "Revoke and Delete of an enrollment offered entries that they refuse",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "SourcedMenu.test_an_enrollment_action_offers_only_what_it_is_about"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-enrollment-changed-meanwhile",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: SourcedMenu.test_an_enrollment_that_changed_meanwhile_is_left_alone",
+   "note": "An enrollment whose state had changed since it was chosen was revoked or deleted after the old question",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "SourcedMenu.test_an_enrollment_that_changed_meanwhile_is_left_alone"
     ]
    }
   }

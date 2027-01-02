@@ -12,6 +12,7 @@ import json
 import re
 import secrets
 import shlex
+from pathlib import Path
 from urllib.parse import urlparse
 
 try:
@@ -31,12 +32,6 @@ except ImportError:  # pragma: no cover - loaded by path without lib/ on sys.pat
     else:
         AGENT_PROXY = None
 
-BOOTSTRAP_TICKET_RE = re.compile(
-    r'^bt1\.[0-9a-f]{16}\.[0-9a-f]{64}$',
-    re.IGNORECASE,
-)
-# 128-bit CSPRNG capability, unpadded base64url. Must match allocator parsing.
-COMPACT_CREDENTIAL_RE = re.compile(r'^[A-Za-z0-9_-]{22}$')
 DNS_HOSTNAME_RE = re.compile(
     r'^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$'
 )
@@ -46,9 +41,7 @@ BT1_TOKEN_RE = re.compile(r'bt1\.[0-9a-f]{16}\.[0-9a-f]{32,}', re.IGNORECASE)
 BOOTSTRAP_ENV_RE = re.compile(r'(FRP_BOOTSTRAP_(?:TICKET|LOCATOR)\s*=\s*)\S+', re.IGNORECASE)
 
 
-# Entry locators are routing indices, never accepted by the existing
-# high-entropy enrollment credential parser.  Do not connect these helpers
-# to the old /i/ handler, which returns a redeemable credential.
+# Entry locators are routing indices, never a credential.
 BOOTSTRAP_LOCATOR_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
 BOOTSTRAP_LOCATOR_RE = re.compile(r'[A-Za-z0-9_-]{8}')
 # /enroll is an existing allocator endpoint (POST).
@@ -56,9 +49,19 @@ BOOTSTRAP_RESERVED_LOCATORS = frozenset({'enroll', 'zt0000', 'zt000000', 'health
 
 # Product-local Apple Silicon interpreter, not an unpinned Homebrew/CLT
 # prerequisite. Pin the upstream release artifact rather than its mutable latest.
-MACOS_RUNTIME_URL = ('https://github.com/astral-sh/python-build-standalone/releases/download/20261123/'
-                     'cpython-3.11.18%2B20261123-aarch64-apple-darwin-install_only.tar.gz')
-MACOS_RUNTIME_SHA256 = 'e1b27b6f634cf9c01722ebae87be0b08c98a21e5b123edbdf3a0e7bf4b57e0ee'
+def _agent_runtimes():
+    """The pinned interpreters, from the module that hands them out."""
+    import importlib.util
+    path = Path(__file__).resolve().with_name('drlink_qualified_artifacts.py')
+    spec = importlib.util.spec_from_file_location('drlink_qualified_artifacts_pins', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {name: item[3] for name, item in module.AGENT_RUNTIMES.items()}
+
+
+AGENT_RUNTIMES = _agent_runtimes()
+MACOS_RUNTIME = 'python-3.11.18-darwin-arm64.tar.gz'
+MACOS_RUNTIME_SHA256 = AGENT_RUNTIMES[MACOS_RUNTIME]
 
 
 
@@ -118,6 +121,82 @@ def entry_proxy(value):
     return cfg.endpoint
 
 
+def entry_proxy_login_help(platform, command):
+    """What to tell the operator when the selected proxy asks for a login.
+
+    The command itself stays credential-free: the user's own curl asks for the
+    password, and Bootstrap asks once more on the Agent Host.
+
+    On Linux and macOS curl must have ended before sudo starts. In a plain pipe both run at once
+    and read the same terminal; sudo-rs (Ubuntu 26.04) then waits for ever for the line that curl took.
+    """
+    if platform == 'windows':
+        lines = ['If the customer proxy asks for a user name and password (error 407):',
+                 '  add  -U <user name>  after the proxy address in the command above.']
+    else:
+        download = command.rpartition('|')[0].replace(' https://', ' -U USER https://')
+        lines = ['If the customer proxy asks for a user name and password (error 407), run this line instead,',
+                 'with the user name of the proxy in place of USER:', '',
+                 "s=$(%s) && printf '%%s\\n' \"$s\" | sudo bash" % download, '']
+    return lines + ['  Type the password when asked, here and once more during the installation.',
+                    '  Never put the password in the command.']
+
+
+def _entry_posix_proxy(endpoint, allocator):
+    """Use the selected proxy for this installation; ask for its login when it wants one."""
+    return r"""# Owner-selected customer proxy for installer-owned downloads only.
+# No direct fallback: a selected proxy that cannot carry a request fails.
+DRLINK_CUSTOMER_PROXY=%s
+entry_proxy_export() {
+  export DRLINK_CUSTOMER_PROXY
+  export http_proxy="$DRLINK_CUSTOMER_PROXY" https_proxy="$DRLINK_CUSTOMER_PROXY"
+  export HTTP_PROXY="$DRLINK_CUSTOMER_PROXY" HTTPS_PROXY="$DRLINK_CUSTOMER_PROXY"
+}
+entry_proxy_quote() { printf '%%s' "$1" | od -An -v -tx1 | tr -d ' 
+' | sed 's/../%%&/g'; }
+entry_proxy_login() {
+  local address="${DRLINK_CUSTOMER_PROXY#http://}" status user password tries=0
+  while :; do
+    # curl reads the proxy from the environment: a password never is an argument.
+    status="$(curl -ks --noproxy "" --max-time 20 -o /dev/null -w '%%{http_connect}' %s || true)"
+    [[ "$status" == 407 ]] || return 0
+    if [[ "$tries" -ge 3 ]]; then
+      echo "ERROR: the customer proxy refused the user name or password (407)." >&2; return 1
+    fi
+    if ! { : < /dev/tty; } 2>/dev/null; then
+      echo "ERROR: the customer proxy asks for a user name and password (407), and there is no terminal to ask on." >&2; return 1
+    fi
+    [[ "$tries" -gt 0 ]] || echo "The customer proxy asks for a user name and password. They are stored on this host only." > /dev/tty
+    tries=$((tries + 1))
+    IFS= read -r -p "Proxy user name: " user < /dev/tty || return 1
+    IFS= read -r -s -p "Proxy password: " password < /dev/tty || return 1
+    echo > /dev/tty
+    DRLINK_CUSTOMER_PROXY="http://$(entry_proxy_quote "$user"):$(entry_proxy_quote "$password")@$address"
+    entry_proxy_export
+  done
+}
+entry_proxy_export
+entry_proxy_login""" % (shell_quote(endpoint), shell_quote(allocator))
+
+
+def _entry_windows_proxy(endpoint, allocator):
+    """The PowerShell counterpart. Everything it sets is put back when Bootstrap ends."""
+    return r"""  # Owner-selected customer proxy for installer-owned downloads only; never a direct fallback.
+  $proxyEndpoint = %s
+  $env:DRLINK_CUSTOMER_PROXY = $env:HTTP_PROXY = $env:HTTPS_PROXY = $proxyEndpoint
+  Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue
+  [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($proxyEndpoint, $false)
+  for ($try = 0; ; $try++) {
+    # curl.exe reads the proxy from the environment: a password never is an argument.
+    if ([string](& curl.exe -k -s --max-time 20 -o NUL -w '%%{http_connect}' %s) -ne '407') { break }
+    if ($try -ge 3) { throw 'the customer proxy refused the user name or password (407)' }
+    if ($try -eq 0) { Write-Host 'The customer proxy asks for a user name and password. They are stored on this computer only.' }
+    $proxyLogin = New-Object Net.NetworkCredential([string](Read-Host 'Proxy user name'), (Read-Host 'Proxy password' -AsSecureString))
+    $env:DRLINK_CUSTOMER_PROXY = $env:HTTP_PROXY = $env:HTTPS_PROXY = 'http://{0}:{1}@{2}' -f [uri]::EscapeDataString($proxyLogin.UserName), [uri]::EscapeDataString($proxyLogin.Password), $proxyEndpoint.Substring(7)
+    [Net.WebRequest]::DefaultWebProxy.Credentials = $proxyLogin
+  }""" % (powershell_quote(endpoint), powershell_quote(allocator))
+
+
 def render_entry_command(authority, locator, platform, proxy=None):
     """Render the owner-approved entry fields only; no enrollment credential.
 
@@ -140,7 +219,7 @@ def render_entry_command(authority, locator, platform, proxy=None):
 
 def entry_claim_message(action, payload):
     """Domain-separated signed claim; never includes a credential."""
-    if action not in ('request', 'redeem'):
+    if action not in ('request', 'redeem', 'install-grant'):
         raise ValueError('invalid entry action')
     fields = {name: payload[name] for name in (
         'locator', 'machine_id', 'hostname', 'public_key', 'nonce', 'timestamp')}
@@ -157,40 +236,11 @@ def entry_enroll_message(enrollment_id, timestamp, body):
         enrollment_id, timestamp, hashlib.sha256(body).hexdigest())).encode('ascii')
 
 
-def accepted_bootstrap_credential(ticket):
-    text = str(ticket or '').strip()
-    return bool(
-        BOOTSTRAP_TICKET_RE.fullmatch(text) or COMPACT_CREDENTIAL_RE.fullmatch(text)
-    )
-
-
-def bootstrap_record_id(ticket):
-    """Internal ticket-file id for a public credential.
-
-    Legacy bt1 uses the explicit id. Compact credentials use the first 16 hex
-    chars of SHA-256 over the exact ASCII credential (same derivation as the
-    allocator). Returns '' when the credential is not an accepted form.
-    """
-    text = str(ticket or '').strip()
-    if BOOTSTRAP_TICKET_RE.fullmatch(text):
-        return text.split('.')[1].lower()
-    if COMPACT_CREDENTIAL_RE.fullmatch(text):
-        return hashlib.sha256(text.encode('ascii')).hexdigest()[:16]
-    return ''
-
-
 def shell_quote(value):
     quoted = shlex.quote(str(value))
     if quoted and quoted[0] not in ("'", '"'):
         quoted = "'" + quoted + "'"
     return quoted
-
-
-def bootstrap_hostname(cfg):
-    """Optional Zero-Touch HTTPS entry authority (not public_hostname)."""
-    if not isinstance(cfg, dict):
-        return ''
-    return str(cfg.get('bootstrap_hostname') or cfg.get('public_hostname') or '').strip().lower()
 
 
 
@@ -256,37 +306,179 @@ def _private_ca_pin_shell(allocator_url, ca_sha256):
         'fp=$(openssl dgst -sha256 $d/ca.der | awk "{print \\$NF}" | tr A-F a-f); '
         'test "$fp" = %s || { echo "ERROR: CA fingerprint mismatch (pinned %s, '
         'got $fp). Nothing was installed." >&2; exit 1; }; '
+        # From here on only the checked certificate counts, not what else came with the download.
+        "openssl x509 -inform DER -in $d/ca.der -out $d/ca.crt; "
     ) % (shell_quote(ca_url), shell_quote(fp), fp)
 
 
+# A small installation of EL10 has the OpenSSL library, which its package manager needs, but not the
+# program. The program itself comes through the Server; the request for it already has to be signed.
+_OPENSSL_FROM_LIBRARY = r'''# The few openssl commands of this setup, for a host that has only the library.
+import base64, ctypes, os, sys
+P, by = ctypes.c_void_p, ctypes.byref
+P256 = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+def die(text):
+    sys.stderr.write("openssl (library): %s\n" % text)
+    raise SystemExit(1)
+for name in ("libcrypto.so.3", "libcrypto.so.1.1"):
+    try:
+        C = ctypes.CDLL(name)
+        break
+    except OSError:
+        pass
+else:
+    die("this host has no OpenSSL library")
+def ptr(name, *args):
+    function = getattr(C, name)
+    function.restype = P
+    return P(function(*args) or die(name + " failed"))
+def ok(name, *args):
+    if getattr(C, name)(*args) != 1:
+        die(name + " failed")
+def written(name, *args):
+    bio, data = ptr("BIO_new", ptr("BIO_s_mem")), P()
+    ok(name, bio, *args)
+    C.BIO_ctrl.restype = ctypes.c_long
+    return ctypes.string_at(data, C.BIO_ctrl(bio, 3, ctypes.c_long(0), by(data)))
+def read(kind, path):
+    data = open(path, "rb").read()
+    return ptr("PEM_read_bio_" + kind, ptr("BIO_new_mem_buf", data, len(data)), None, None, None)
+def der(pem):
+    return base64.b64decode(b"".join(pem.split(b"\n")[1:-2]))
+command, rest, option = sys.argv[1], sys.argv[2:], {}
+while rest:
+    word = rest.pop(0)
+    option[word] = rest.pop(0) if word in ("-in", "-out", "-outform", "-name", "-sign") and rest else True
+def put(data):
+    if "-out" in option:
+        with open(option["-out"], "wb") as out:
+            out.write(data)
+    else:
+        sys.stdout.buffer.write(data)
+if command == "rand" and set(option) == {"-hex", "16"}:
+    put(os.urandom(16).hex().encode() + b"\n")
+elif command == "ecparam" and option.get("-name") == "prime256v1" and "-genkey" in option:
+    context, key = ptr("EVP_PKEY_CTX_new_id", 408, None), P()
+    ok("EVP_PKEY_keygen_init", context)
+    ok("EVP_PKEY_CTX_ctrl_str", context, b"ec_paramgen_curve", b"prime256v1")
+    ok("EVP_PKEY_keygen", context, by(key))
+    put(written("PEM_write_bio_PrivateKey_traditional", key, None, None, 0, None, None))
+elif command in ("ec", "pkey") and "-in" in option:
+    key = read("PUBKEY" if "-pubin" in option else "PrivateKey", option["-in"])
+    public = written("PEM_write_bio_PUBKEY", key)
+    if "-text" in option:
+        if not der(public).startswith(P256):
+            die("not a P-256 key")
+        put(b"Public-Key: (256 bit)\nASN1 OID: prime256v1\nNIST CURVE: P-256\n")
+    elif "-pubin" in option or "-pubout" in option:
+        put(der(public) if option.get("-outform") == "DER" else public)
+    else:
+        die("unsupported command")
+elif command == "dgst" and "-sha256" in option and "-sign" in option:
+    data, size = sys.stdin.buffer.read(), ctypes.c_size_t()
+    state = ptr("EVP_MD_CTX_new")
+    ok("EVP_DigestSignInit", state, None, ptr("EVP_sha256"), None, read("PrivateKey", option["-sign"]))
+    ok("EVP_DigestSign", state, None, by(size), data, ctypes.c_size_t(len(data)))
+    signature = ctypes.create_string_buffer(size.value)
+    ok("EVP_DigestSign", state, signature, by(size), data, ctypes.c_size_t(len(data)))
+    put(signature.raw[:size.value])
+elif command == "x509" and "-in" in option:
+    certificate = written("PEM_write_bio_X509", read("X509", option["-in"]))
+    if "-noout" not in option:
+        put(der(certificate) if option.get("-outform") == "DER" else certificate)
+else:
+    die("unsupported command")
+'''
+
+
 def _entry_posix_runtime_setup():
-    """Provision missing Linux prerequisites via existing OS repository trust.
+    """Python for a host that has none, from the DRLink Server and from nowhere else.
 
     This is part of the downloaded entry, never a customer command field.
     Do not change repository configuration, trust anchors or system Python
-    links. Darwin can install the independently pinned portable runtime in
-    the product-owned directory, without installing CLT or Homebrew.
+    links. A Mac keeps the pinned runtime in the product-owned directory,
+    without CLT or Homebrew. Linux uses it only until the installer has got
+    the package of the distribution through the Server.
     """
-    return r"""entry_os="$(uname -s)"
-entry_linux_python_package() {
-  case "$1:$2" in
-    rhel:8|centos:8|rocky:8|almalinux:8|ol:8) printf '%s' python39 ;;
-    *) printf '%s' python3 ;;
-  esac
+    text = r"""entry_os="$(uname -s)"
+entry_sha256() {
+  local sum=(sha256sum)
+  type sha256sum >/dev/null 2>&1 || sum=(shasum -a 256)
+  "${sum[@]}" "$1" | awk '{print tolower($1)}'
 }
-entry_install_linux_packages() {
-  [[ "$entry_os" == Linux ]] || return 1
-  if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y "$@"
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y "$@"
+entry_server_python() {
+  # The same Server, certificate and customer proxy as for the installer; no other address.
+  local name="$1" want="$2" archive="$3" code tries=0
+  local origin="${FRP_ALLOCATOR_URL%/enroll}"
+  echo "Getting Python from the DRLink Server ..." >&2
+  while :; do
+    code="$(curl -sS --proto "=https" --tlsv1.2 --max-redirs 0 --max-time 900 --cacert "$FRP_ALLOCATOR_CA_FILE" \
+      -o "$archive" -w '%{http_code}' "$origin/artifacts/runtime/$name")" || code=000
+    [[ "$code" != 200 ]] || break
+    if [[ "$code" == 503 && "$tries" -lt 120 ]]; then
+      # The Server is still fetching it, or serves many hosts at this moment.
+      tries=$((tries + 1)); sleep 5; continue
+    fi
+    echo "ERROR: this host has no Python 3.7 or newer, and the DRLink Server did not provide it (HTTP $code)." >&2
+    if [[ "$code" == 502 && -s "$archive" ]]; then head -c 1500 "$archive" | LC_ALL=C tr -cd '\n\40-\176' >&2; fi
+    echo "Nothing was installed. Correct the cause and run the same command again." >&2
+    return 1
+  done
+  [[ "$(entry_sha256 "$archive")" == "$want" ]] || {
+    echo "ERROR: managed Python archive SHA256 mismatch. Nothing was installed." >&2; return 1
+  }
+}
+entry_tools() {
+  # What this command brings along is found in one folder, which goes away with it. The installer
+  # does not count it as installed. A hardened host may not run programs from /tmp.
+  local dir
+  [[ -z "${FRP_BOOTSTRAP_TOOLS_DIR:-}" ]] || return 0
+  ENTRY_TOOLS_HOME="$(mktemp -d /var/lib/drlink-bootstrap.XXXXXX)" || return 1
+  for dir in "$WORKDIR" "$ENTRY_TOOLS_HOME"; do
+    mkdir -m 0700 "$dir/tools" && printf '#!/bin/sh\nexit 0\n' > "$dir/tools/probe" && chmod 0700 "$dir/tools/probe" || return 1
+    if "$dir/tools/probe" 2>/dev/null; then
+      rm -f "$dir/tools/probe"
+      export FRP_BOOTSTRAP_TOOLS_DIR="$dir/tools" PATH="$dir/tools:$PATH"
+      return 0
+    fi
+  done
+  echo "ERROR: this host runs no program from /tmp or /var/lib (mount option noexec). Nothing was installed." >&2
+  return 1
+}
+entry_unpack() {
+  # A small installation of RHEL and its relatives has no tar, but the Python of its package manager.
+  if command -v tar >/dev/null 2>&1; then
+    tar -xzf "$1" --no-same-owner -C "$2"
+  elif [[ -x /usr/libexec/platform-python ]]; then
+    /usr/libexec/platform-python -I -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"
   else
-    echo "ERROR: no supported OS package manager for Bootstrap dependencies" >&2
+    echo "ERROR: the program tar is missing on this host. Install it, then run the same command again." >&2
     return 1
   fi
+}
+entry_linux_python() {
+  # Only for the way to the package manager; it goes away with this script.
+  local name want dir
+  case "$(uname -m)" in
+    x86_64|amd64) name=@LINUX_AMD64@ want=@LINUX_AMD64_SHA@ ;;
+    aarch64|arm64) name=@LINUX_ARM64@ want=@LINUX_ARM64_SHA@ ;;
+    *) echo "ERROR: this host has no Python 3.7 or newer, and there is none for the processor $(uname -m)." >&2; return 1 ;;
+  esac
+  entry_server_python "$name" "$want" "$WORKDIR/python.tar.gz" || return 1
+  entry_tools || return 1
+  dir="${FRP_BOOTSTRAP_TOOLS_DIR%/tools}"
+  entry_unpack "$WORKDIR/python.tar.gz" "$dir" || {
+    echo "ERROR: Python could not be unpacked in $dir (150 MB of free space are needed). Nothing was installed." >&2; return 1
+  }
+  rm -f "$WORKDIR/python.tar.gz"
+  "$dir/python/bin/python3" -I -c 'import ssl, sqlite3' >/dev/null 2>&1 || {
+    echo "ERROR: the Python from the DRLink Server does not run on this host. Install python3 with the package manager of" >&2
+    echo "this host, then run the same command again. Nothing was installed." >&2
+    return 1
+  }
+  ln -s "$dir/python/bin/python3" "$FRP_BOOTSTRAP_TOOLS_DIR/python3" || return 1
+  hash -r
+  ENTRY_PYTHON="$FRP_BOOTSTRAP_TOOLS_DIR/python3"
 }
 entry_find_python() {
   local candidate bin
@@ -315,13 +507,19 @@ entry_find_python() {
 entry_ensure_openssl() {
   command -v openssl >/dev/null 2>&1 && return 0
   if [[ "$entry_os" == Linux ]]; then
-    entry_install_linux_packages openssl || return 1
+    entry_ensure_python || return 1
+    entry_tools || return 1
+    { printf '#!%s -I\n' "$(type -P "$ENTRY_PYTHON")"; cat <<'DRLINK_OPENSSL'
+@OPENSSL_FROM_LIBRARY@DRLINK_OPENSSL
+    } > "$FRP_BOOTSTRAP_TOOLS_DIR/openssl" || return 1
+    chmod 0700 "$FRP_BOOTSTRAP_TOOLS_DIR/openssl"
     hash -r
+    openssl rand -hex 16 >/dev/null && return 0
   fi
-  command -v openssl >/dev/null 2>&1 || {
-    echo "ERROR: Bootstrap cannot provision OpenSSL on this host" >&2
-    return 1
-  }
+  echo "ERROR: the program openssl is missing on this host; it makes the key this host identifies itself with." >&2
+  echo "Install the package openssl from the package source or installation medium of this system, then run the same" >&2
+  echo "command again. Nothing was installed." >&2
+  return 1
 }
 entry_owned_path() {
   local path="$1" meta owner mode
@@ -355,8 +553,17 @@ entry_macos_python_path() {
   "$bin" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info[:3] == (3,11,18) else 1)' >/dev/null 2>&1 || return 1
   printf '%s' "$bin"
 }
+entry_macos_earlier_python() {
+  # The runtime that an earlier release of this product installed: its own
+  # directories and record, only another archive than the one of today.
+  local base="$1" runtime="$1/runtime/python" marker="$1/runtime/python/.drlink-runtime-sha256" sha
+  entry_owned_directory "$base" && entry_owned_directory "$base/runtime" &&
+    entry_owned_directory "$runtime" && [[ -f "$marker" ]] && entry_owned_path "$marker" || return 1
+  sha="$(cat "$marker")"
+  [[ "$sha" =~ ^[0-9a-f]{64}$ && "$sha" != @MACOS_SHA@ ]]
+}
 entry_macos_install_python() (
-  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got runtime_url test_runtime=0
+  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive
   [[ "$entry_os" == Darwin && "$(uname -m)" == arm64 ]] || {
     echo "ERROR: the managed runtime requires Apple Silicon macOS" >&2; return 1
   }
@@ -368,30 +575,15 @@ entry_macos_install_python() (
   }
   if [[ -e "$runtime" || -L "$runtime" ]]; then
     entry_macos_python_path "$base" >/dev/null && return 0
-    echo "ERROR: existing managed Python runtime is invalid; refusing replacement" >&2
-    return 1
+    entry_macos_earlier_python "$base" || {
+      echo "ERROR: existing managed Python runtime is invalid; refusing replacement" >&2
+      return 1
+    }
   fi
   stage="$(mktemp -d "$base/runtime/.python-install.XXXXXX")" || return 1
   trap 'rm -rf "$stage"' EXIT
   archive="$scratch/drlink-macos-python.tar.gz"
-  runtime_url='@MACOS_URL@'
-  if [[ -n "${FRP_MACOS_RUNTIME_URL:-}" ]]; then
-    runtime_url="$FRP_MACOS_RUNTIME_URL"
-    test_runtime=1
-    [[ "$runtime_url" =~ ^https://download\.datarelay\.run/test/pr-339/[0-9a-f]{40}/[1-9][0-9]*/r2-package-runtime/macos-python-runtime\.tar\.gz$ ]] || {
-      echo "ERROR: invalid TEST macOS runtime URL" >&2; return 1
-    }
-  fi
-  echo "Preparing Data Relay Link managed Python runtime ..." >&2
-  if [[ "$test_runtime" == 1 ]]; then
-    curl -fsS --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 300 "$runtime_url" -o "$archive" || return 1
-  else
-    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 "$runtime_url" -o "$archive" || return 1
-  fi
-  got="$(shasum -a 256 "$archive" | awk '{print tolower($1)}')" || return 1
-  [[ "$got" == @MACOS_SHA@ ]] || {
-    echo "ERROR: managed Python archive SHA256 mismatch" >&2; return 1
-  }
+  entry_server_python @MACOS_NAME@ @MACOS_SHA@ "$archive" || return 1
   # Exact upstream archive was inspected; never extract before digest match.
   tar -xzf "$archive" --no-same-owner -C "$stage" || return 1
   [[ -d "$stage/python" && ! -L "$stage/python" && -x "$stage/python/bin/python3" ]] || return 1
@@ -399,14 +591,20 @@ entry_macos_install_python() (
   "$stage/python/bin/python3" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info[:3] == (3,11,18) else 1)' || return 1
   printf '%s\n' @MACOS_SHA@ >"$stage/python/.drlink-runtime-sha256" || return 1
   # rename never merges into an existing directory. A concurrent successful
-  # install can be reused, but no partial or unknown runtime is executed.
+  # install can be reused, but no partial or unknown runtime is executed. An
+  # earlier runtime steps aside only now, and comes back if the new one cannot
+  # take its place.
+  if entry_macos_earlier_python "$base"; then
+    mv "$runtime" "$stage/earlier" || return 1
+  fi
   if ! "$stage/python/bin/python3" -I -c 'import os,sys; os.rename(sys.argv[1],sys.argv[2])' "$stage/python" "$runtime"; then
+    [[ ! -d "$stage/earlier" || -e "$runtime" ]] || mv "$stage/earlier" "$runtime"
     entry_macos_python_path "$base" >/dev/null || return 1
   fi
   entry_macos_python_path "$base" >/dev/null || return 1
 )
 entry_ensure_python() {
-  local package ID="" VERSION_ID="" macbase='/Library/Application Support/drlink'
+  local macbase='/Library/Application Support/drlink'
   if [[ "$entry_os" == Darwin ]]; then
     if ENTRY_PYTHON="$(entry_macos_python_path "$macbase")"; then
       export PATH="${ENTRY_PYTHON%/*}:$PATH"
@@ -422,17 +620,15 @@ entry_ensure_python() {
     return 0
   fi
   entry_find_python && return 0
-  if [[ "$entry_os" == Linux ]]; then
-    if [[ -r /etc/os-release ]]; then . /etc/os-release; fi
-    package="$(entry_linux_python_package "$ID" "${VERSION_ID%%.*}")"
-    entry_install_linux_packages "$package" || return 1
-    hash -r
-    entry_find_python && return 0
-  fi
-  echo "ERROR: compatible Python runtime is not available to the Bootstrap" >&2
-  return 1
-}""".replace('@MACOS_SHA@', shell_quote(MACOS_RUNTIME_SHA256)).replace(
-        '@MACOS_URL@', shell_quote(MACOS_RUNTIME_URL))
+  entry_linux_python
+}"""
+    text = text.replace('@OPENSSL_FROM_LIBRARY@', _OPENSSL_FROM_LIBRARY)
+    for mark, name in (('MACOS', MACOS_RUNTIME), ('LINUX_AMD64', 'python-3.11.18-linux-amd64.tar.gz'),
+                       ('LINUX_ARM64', 'python-3.11.18-linux-arm64.tar.gz')):
+        digest = shell_quote(AGENT_RUNTIMES[name])
+        text = text.replace('@%s_SHA@' % mark, digest).replace(
+            '@%s@' % ('MACOS_NAME' if mark == 'MACOS' else mark), shell_quote(name))
+    return text
 
 
 def _qualified_linux_shell(installer_url, allocator_url, ca_file, bundle_file, workdir, *, entry=False):
@@ -604,9 +800,8 @@ def _pinned_or_stock_curl_line(url_var, dest_var, pin_private_ca):
     ) % (url_var, dest_var, stock)
 
 
-def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installer_url,
-                                     qualified_provenance=None, *, entry_locator=None, ca_pem=None,
-                                     customer_proxy=None):
+def render_short_url_bootstrap_script(allocator_url, ca_sha256, installer_url, *, entry_locator, ca_pem,
+                                     qualified_provenance=None, customer_proxy=None):
     """Return the short-URL bootstrap using direct, validated installer env.
 
     Downloads installer + SHA256SUMS, verifies the exact expected hash, then
@@ -615,13 +810,9 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
     allocator = str(allocator_url or '').strip()
     ca = str(ca_sha256 or '').strip().lower()
     if not allocator.startswith('https://') or not re.fullmatch(r'[0-9a-f]{64}', ca):
-        raise ValueError('allocator URL and pinned CA fingerprint are required')
-    entry = entry_locator is not None
-    if entry:
-        if ticket or not is_bootstrap_locator(entry_locator) or not ca_pem:
-            raise ValueError('secret-free entry locator and public CA required')
-    elif not BOOTSTRAP_TICKET_RE.fullmatch(str(ticket or '')):
-        raise ValueError('internal bootstrap ticket required for stage-1')
+        raise ValueError('enrollment URL and pinned CA fingerprint are required')
+    if not is_bootstrap_locator(entry_locator) or not ca_pem:
+        raise ValueError('secret-free entry locator and public CA required')
     installer = str(installer_url or '').strip()
     if not installer.lower().startswith('https://'):
         raise ValueError('installer URL must be HTTPS')
@@ -669,33 +860,22 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
         'EXPECTED_NAMES=%s' % shell_quote(names_csv),
         'FRP_ALLOCATOR_URL=%s' % shell_quote(allocator),
         'FRP_ALLOCATOR_CA_SHA256=%s' % shell_quote(ca),
-        ('FRP_BOOTSTRAP_LOCATOR=%s' % shell_quote(entry_locator) if entry else
-         'FRP_BOOTSTRAP_TICKET=%s' % shell_quote(ticket)),
-        ('unset FRP_BOOTSTRAP_TICKET; export FRP_ALLOCATOR_URL FRP_ALLOCATOR_CA_SHA256 FRP_BOOTSTRAP_LOCATOR'
-         if entry else 'export FRP_ALLOCATOR_URL FRP_ALLOCATOR_CA_SHA256 FRP_BOOTSTRAP_TICKET'),
+        'FRP_BOOTSTRAP_LOCATOR=%s' % shell_quote(entry_locator),
+        'export FRP_ALLOCATOR_URL FRP_ALLOCATOR_CA_SHA256 FRP_BOOTSTRAP_LOCATOR',
         'export FRP_ZERO_TOUCH=1',
         'WORKDIR="$(mktemp -d /tmp/drlink-bootstrap.XXXXXX)"',
-        'cleanup() { rm -rf "$WORKDIR"; }',
+        'cleanup() { rm -rf "$WORKDIR" ${ENTRY_TOOLS_HOME:+"$ENTRY_TOOLS_HOME"}; }',
         'trap cleanup EXIT',
         'umask 077',
-        *([
-            '# Owner-selected customer proxy for installer-owned downloads only.',
-            '# No direct fallback: a selected proxy that cannot carry a request fails.',
-            'DRLINK_CUSTOMER_PROXY=%s' % shell_quote(proxy_endpoint),
-            'export DRLINK_CUSTOMER_PROXY',
-            'export http_proxy="$DRLINK_CUSTOMER_PROXY" https_proxy="$DRLINK_CUSTOMER_PROXY"',
-            'export HTTP_PROXY="$DRLINK_CUSTOMER_PROXY" HTTPS_PROXY="$DRLINK_CUSTOMER_PROXY"',
-        ] if proxy_endpoint else []),
-        *([
-            _entry_posix_runtime_setup(),
-            'entry_ensure_openssl',
-            'FRP_ALLOCATOR_CA_FILE="$WORKDIR/allocator-ca.crt"',
-            'printf %s %s > "$FRP_ALLOCATOR_CA_FILE"' % ('%s', shell_quote(ca_pem)),
-            'openssl x509 -in "$FRP_ALLOCATOR_CA_FILE" -outform DER -out "$WORKDIR/ca.der"',
-            '''CA_GOT="$(openssl dgst -sha256 "$WORKDIR/ca.der" | awk '{print tolower($NF)}')"''',
-            '[[ "$CA_GOT" == "$FRP_ALLOCATOR_CA_SHA256" ]] || { echo "ERROR: CA fingerprint mismatch" >&2; exit 1; }',
-            'export FRP_ALLOCATOR_CA_FILE',
-        ] if entry else []),
+        *([_entry_posix_proxy(proxy_endpoint, allocator)] if proxy_endpoint else []),
+        _entry_posix_runtime_setup(),
+        'FRP_ALLOCATOR_CA_FILE="$WORKDIR/allocator-ca.crt"',
+        'printf %s %s > "$FRP_ALLOCATOR_CA_FILE"' % ('%s', shell_quote(ca_pem)),
+        'entry_ensure_openssl',
+        'openssl x509 -in "$FRP_ALLOCATOR_CA_FILE" -outform DER -out "$WORKDIR/ca.der"',
+        'CA_GOT="$(entry_sha256 "$WORKDIR/ca.der")"',
+        '[[ "$CA_GOT" == "$FRP_ALLOCATOR_CA_SHA256" ]] || { echo "ERROR: CA fingerprint mismatch" >&2; exit 1; }',
+        'export FRP_ALLOCATOR_CA_FILE',
         'SUMS_FILE="$WORKDIR/SHA256SUMS"',
         'INSTALLER_FILE="$WORKDIR/bootstrap-client.sh"',
         _pinned_or_stock_curl_line('SUMS_URL', 'SUMS_FILE', same_https_origin(sums_url, allocator_url)),
@@ -716,20 +896,18 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
         '  exit 1',
         'fi',
         *provenance_lines,
-        *(['entry_ensure_python'] if entry else []),
+        'entry_ensure_python',
         'chmod 0700 "$INSTALLER_FILE"',
         '# Same-origin artifacts use FRP_ALLOCATOR_CA_FILE when the fresh-client',
         '# command supplied it. A distinct public installer origin uses stock OS trust.',
         '# The installer then pins this CA by fingerprint before enrollment.',
-        _qualified_linux_shell(installer, allocator_url, '', '$INSTALLER_FILE', '$WORKDIR', entry=entry),
+        _qualified_linux_shell(installer, allocator_url, '', '$INSTALLER_FILE', '$WORKDIR', entry=True),
         'FRP_INSTALLER_URL="$INSTALLER_URL" FRP_BUNDLE_FILE="$INSTALLER_FILE" bash "$INSTALLER_FILE"',
         '',
     ]
-    if entry:
-        # Bash reads the complete compound command before executing it.
-        # An incomplete HTTP response cannot run an otherwise valid prefix.
-        return '#!/bin/bash\n{\n' + '\n'.join(lines[1:]) + '\n}\n'
-    return '\n'.join(lines)
+    # Bash reads the complete compound command before executing it.
+    # An incomplete HTTP response cannot run an otherwise valid prefix.
+    return '#!/bin/bash\n{\n' + '\n'.join(lines[1:]) + '\n}\n'
 
 
 def _entry_windows_download_client(private_ca_origin, installer_url):
@@ -875,25 +1053,19 @@ def windows_current_path_refresh():
 
 
 def render_short_url_windows_bootstrap_script(
-    allocator_url, ca_sha256, ticket, installer_url, *, entry_locator=None, ca_pem=None,
-    customer_proxy=None
+    allocator_url, ca_sha256, installer_url, *, entry_locator, ca_pem, customer_proxy=None
 ):
     """Return a PowerShell bootstrap that verifies the installer before -File."""
     allocator = str(allocator_url or '').strip()
     ca = str(ca_sha256 or '').strip().lower()
-    ticket = str(ticket or '').strip()
     installer = str(installer_url or '').strip()
     if not allocator.lower().startswith('https://'):
-        raise ValueError('allocator URL must be HTTPS')
+        raise ValueError('enrollment URL must be HTTPS')
     if len(ca) != 64 or any(ch not in '0123456789abcdef' for ch in ca):
         raise ValueError('invalid CA fingerprint')
     proxy_endpoint = entry_proxy(customer_proxy)
-    entry = entry_locator is not None
-    if entry:
-        if ticket or not is_bootstrap_locator(entry_locator) or not ca_pem:
-            raise ValueError('secret-free entry locator and public CA required')
-    elif not accepted_bootstrap_credential(ticket):
-        raise ValueError('invalid bootstrap ticket')
+    if not is_bootstrap_locator(entry_locator) or not ca_pem:
+        raise ValueError('secret-free entry locator and public CA required')
     if not installer.lower().startswith('https://'):
         raise ValueError('installer URL must be HTTPS')
     sums_url = sha256sums_url_for_installer(installer)
@@ -907,68 +1079,31 @@ def render_short_url_windows_bootstrap_script(
         "$ErrorActionPreference = 'Stop'",
         "$ProgressPreference = 'SilentlyContinue'",
         *([
-            '# Owner-selected customer proxy for installer-owned downloads only.',
-            "$env:DRLINK_CUSTOMER_PROXY = %s" % powershell_quote(proxy_endpoint),
-            '$env:HTTP_PROXY = $env:DRLINK_CUSTOMER_PROXY',
-            '$env:HTTPS_PROXY = $env:DRLINK_CUSTOMER_PROXY',
-            '[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:DRLINK_CUSTOMER_PROXY, $true)',
+            '$savedWebProxy = [Net.WebRequest]::DefaultWebProxy',
+            "$savedProxyEnv = @{}",
+            "foreach ($name in @('DRLINK_CUSTOMER_PROXY','HTTP_PROXY','HTTPS_PROXY','NO_PROXY')) { $savedProxyEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
         ] if proxy_endpoint else []),
-        *([
-            "$savedBootstrapEnv = @{}",
-            "foreach ($name in @('FRP_ALLOCATOR_URL','FRP_ALLOCATOR_CA_SHA256','FRP_ALLOCATOR_CA_FILE','FRP_BOOTSTRAP_TICKET','FRP_BOOTSTRAP_LOCATOR','FRP_ZERO_TOUCH','FRP_PLATFORM','FRP_EXPECTED_SOURCE_HEAD','FRP_EXPECTED_SOURCE_REF','FRP_RELEASE_CHANNEL','FRP_BUNDLE_SHA256','PSModulePath')) { $savedBootstrapEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
-            "$savedSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol",
-        ] if entry else []),
+        "$savedBootstrapEnv = @{}",
+        "foreach ($name in @('FRP_ALLOCATOR_URL','FRP_ALLOCATOR_CA_SHA256','FRP_ALLOCATOR_CA_FILE','FRP_BOOTSTRAP_LOCATOR','FRP_ZERO_TOUCH','FRP_PLATFORM','FRP_EXPECTED_SOURCE_HEAD','FRP_EXPECTED_SOURCE_REF','FRP_RELEASE_CHANNEL','FRP_BUNDLE_SHA256','PSModulePath')) { $savedBootstrapEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
+        "$savedSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol",
         "$dir = Join-Path $env:TEMP ('frp-bs-' + [guid]::NewGuid().ToString('N'))",
         'New-Item -ItemType Directory -Force -Path $dir | Out-Null',
         'try {',
         "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+        *([_entry_windows_proxy(proxy_endpoint, allocator)] if proxy_endpoint else []),
         "  $sums = Join-Path $dir 'SHA256SUMS'",
         "  $installer = Join-Path $dir 'bootstrap-client.ps1'",
     ]
-    if entry or private_ca_origin:
-        lines.extend(["  $ca = Join-Path $dir 'ca.crt'"])
-        if entry:
-            lines.append('  [IO.File]::WriteAllText($ca,%s)' % powershell_quote(ca_pem))
-        else:
-            lines.extend([
-                "  $curl = Get-Command curl.exe -ErrorAction Stop",
-                '  & $curl.Source --fail --silent --show-error --max-time 30 --proto =https --insecure -o $ca %s'
-                % powershell_quote(ca_crt_url(allocator)),
-                '  if ($LASTEXITCODE -ne 0) { throw "ca.crt download failed" }',
-            ])
-        lines.extend([
-            '  $caCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ca)',
-            '  $fp = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($caCert.RawData)) -replace \'-\',\'\'',
-            '  if ($fp.ToLowerInvariant() -ne %s) { throw "CA fingerprint mismatch" }'
-            % powershell_quote(ca),
-        ])
-        if entry:
-            lines.append('  $env:FRP_ALLOCATOR_CA_FILE = $ca')
-    if private_ca_origin and not entry:
-        installer_host = (urlparse(installer).hostname or '').lower()
-        lines.extend([
-            '  $script:drlinkCaCert = $caCert',
-            '  $script:drlinkCaThumb = $caCert.Thumbprint',
-            '  $script:drlinkPinHost = %s' % powershell_quote(installer_host),
-            '  $oldCertCallback = [Net.ServicePointManager]::ServerCertificateValidationCallback',
-            '  [Net.ServicePointManager]::ServerCertificateValidationCallback = {',
-            '    param($snd,$cert,$chain,$pol)',
-            '    if (-not $snd -or -not $snd.RequestUri -or $snd.RequestUri.Host.ToLowerInvariant() -ne $script:drlinkPinHost) { return $false }',
-            # The only permissible OS trust error is the expected untrusted
-            # private CA. A matching CA signature NEVER overrides hostname
-            # mismatch or a missing peer certificate.
-            '    if (([int]$pol -band 3) -ne 0 -or $null -eq $cert -or $null -eq $chain) { return $false }',
-            '    $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $cert',
-            '    $chain.ChainPolicy.ExtraStore.Add($script:drlinkCaCert) | Out-Null',
-            '    $chain.ChainPolicy.VerificationFlags = [System.Security.Cryptography.X509Certificates.X509VerificationFlags]::AllowUnknownCertificateAuthority',
-            '    $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck',
-            '    if (-not $chain.Build($leaf)) { return $false }',
-            '    $rootEl = $chain.ChainElements[$chain.ChainElements.Count-1].Certificate',
-            '    return ($rootEl.Thumbprint -eq $script:drlinkCaThumb)',
-            '  }',
-        ])
-    if entry:
-        lines.append("  $artifactOrigin = %s" % powershell_quote(installer))
+    lines.extend([
+        "  $ca = Join-Path $dir 'ca.crt'",
+        '  [IO.File]::WriteAllText($ca,%s)' % powershell_quote(ca_pem),
+        '  $caCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ca)',
+        '  $fp = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($caCert.RawData)) -replace \'-\',\'\'',
+        '  if ($fp.ToLowerInvariant() -ne %s) { throw "CA fingerprint mismatch" }'
+        % powershell_quote(ca),
+        '  $env:FRP_ALLOCATOR_CA_FILE = $ca',
+        "  $artifactOrigin = %s" % powershell_quote(installer),
+    ])
     lines.append(_entry_windows_download_client(private_ca_origin, installer))
     lines.extend([
         '  $wc.DownloadFile(%s, $sums)' % powershell_quote(sums_url),
@@ -986,36 +1121,31 @@ def render_short_url_windows_bootstrap_script(
         _qualified_windows_shell(installer, allocator, '$got', '$want'),
         '  $env:FRP_ALLOCATOR_URL = %s' % powershell_quote(allocator),
         '  $env:FRP_ALLOCATOR_CA_SHA256 = %s' % powershell_quote(ca),
-        ('  $env:FRP_BOOTSTRAP_LOCATOR = %s' % powershell_quote(entry_locator) if entry else
-         '  $env:FRP_BOOTSTRAP_TICKET = %s' % powershell_quote(ticket)),
-        *(['  Remove-Item Env:FRP_BOOTSTRAP_TICKET -ErrorAction SilentlyContinue'] if entry else []),
+        '  $env:FRP_BOOTSTRAP_LOCATOR = %s' % powershell_quote(entry_locator),
         "  $env:FRP_ZERO_TOUCH = '1'",
         "  $env:FRP_PLATFORM = 'windows'",
-        *(["  [Environment]::SetEnvironmentVariable('PSModulePath', $null, 'Process')"] if entry else []),
+        "  [Environment]::SetEnvironmentVariable('PSModulePath', $null, 'Process')",
         '  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -ZeroTouch',
         '  $rc = $LASTEXITCODE',
-        '  Remove-Item Env:FRP_BOOTSTRAP_TICKET -ErrorAction SilentlyContinue',
-        '  if ($rc -ne 0) { exit $rc }',
+        # exit would close the window of the administrator together with the reason above.
+        '  if ($rc -ne 0) { throw ("The installation did not finish (exit code {0}). The reason is above." -f $rc) }',
         windows_current_path_refresh(),
         '} finally {',
     ])
-    if private_ca_origin and not entry:
-        lines.append(
-            '  [Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCertCallback'
-        )
     lines.extend([
         *([
-            "  foreach ($name in $savedBootstrapEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedBootstrapEnv[$name], 'Process') }",
-            "  [Net.ServicePointManager]::SecurityProtocol = $savedSecurityProtocol",
-            "  if ($caCert) { $caCert.Dispose() }",
-        ] if entry else []),
+            "  foreach ($name in $savedProxyEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedProxyEnv[$name], 'Process') }",
+            '  [Net.WebRequest]::DefaultWebProxy = $savedWebProxy',
+            '  $proxyLogin = $null',
+        ] if proxy_endpoint else []),
+        "  foreach ($name in $savedBootstrapEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedBootstrapEnv[$name], 'Process') }",
+        "  [Net.ServicePointManager]::SecurityProtocol = $savedSecurityProtocol",
+        "  if ($caCert) { $caCert.Dispose() }",
         '  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue',
         '}',
         '',
     ])
-    if entry:
-        return '& {\n' + '\n'.join(lines[1:]) + '\n}\n'
-    return '\n'.join(lines)
+    return '& {\n' + '\n'.join(lines[1:]) + '\n}\n'
 
 def redact_text(text):
     """Redact internal bootstrap tickets and /i/<handle> path segments."""

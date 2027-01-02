@@ -81,6 +81,36 @@ pq_ssh_confirm_yes() {
   printf 'y\n' | ssh -tt "${PROD_QUAL_SSH_OPTS[@]}" "$alias" "$@"
 }
 
+# An external result counts only when the Server itself sees the external host as the other end of a connection.
+# A connection through a tunnel arrives from another address, and a host of the same site is not external.
+pq_external_source_is_proven() {
+  local port="$1" peers hold
+  pq_ssh "$PQ_AWS" "python3 -c 'import socket,time; s=socket.create_connection((\"$PROD_QUAL_SERVER_IP\",$port),10); time.sleep(15)'" >/dev/null 2>&1 &
+  hold=$!
+  peers="$(pq_ssh "$PROD_QUAL_SERVER" "for i in 1 2 3 4 5; do sleep 2; ss -Htn state established '( sport = :$port )' | awk '{print \$NF}'; done | sort -u")"
+  wait "$hold"
+  PEERS="$peers" python3 - "$PQ_AWS" "$PROD_QUAL_SERVER_IP" "${PROD_QUAL_AGENT_HOSTS[@]}" <<'PY'
+import ipaddress, os, socket, subprocess, sys
+def address(alias):
+    told = subprocess.run(["ssh", "-G", alias], capture_output=True, text=True).stdout
+    return socket.gethostbyname(next(line.split()[1] for line in told.splitlines() if line.startswith("hostname ")))
+external, server = sys.argv[1:3]
+wanted = address(external)
+seen = {word.rsplit(":", 1)[0].strip("[]").removeprefix("::ffff:") for word in os.environ["PEERS"].split()}
+if not ipaddress.ip_address(wanted).is_global:
+    problem = "it has no public address"
+elif wanted in {server} | {address(alias) for alias in sys.argv[3:] if alias != external}:
+    problem = "it shares its address with the Server or an Agent"
+elif wanted not in seen:
+    problem = "the Server does not see it"
+else:
+    problem = None
+print("EXTERNAL_SOURCE %s address=%s seen_by_server=%s%s" % (
+    "NOT_PROVEN" if problem else "PROVEN", wanted, ",".join(sorted(seen)) or "none", ": " + problem if problem else ""))
+sys.exit(bool(problem))
+PY
+}
+
 pq_gate() {
   local name="$1" status="$2" requested_status="$2" prior_status=""
   local gates="${PROD_QUAL_GATES:-}"
@@ -142,8 +172,219 @@ pq_gate_token() {
   printf '%s' "${token//./_}"
 }
 
+# Gates that every complete, successful production qualification run records.
+# Per-platform matrix rows and the optional macOS retry remain separately
+# represented by FUNCTIONAL_FULL_MATRIX; HEADROOM_LIMIT is intentionally not
+# a PASS status and is accepted only for the documented 250/500 load tiers.
+PROD_QUAL_MANDATORY_PASS_GATES=(
+  UPGRADE_NATIVE_AGENT_COHORT
+  CHATGPT_OWNER_UI_ACCEPTANCE MCP_REAL_E2E CHATGPT_OWNER_UI_USER_AUTH
+  CHATGPT_OWNER_UI_TOOL_DISCOVERY CHATGPT_OWNER_UI_ALLOW_DENY
+  FUNCTIONAL_MATRIX_SCRIPT FUNCTIONAL_FULL_MATRIX ZERO_TOUCH_REAL_E2E
+  SERVICE_LIFECYCLE_REAL_E2E MULTI_HOST_SIMULTANEOUS_OPERATION
+  SERVER_REBOOT_RECOVERY CLIENT_RESTART_RECOVERY RECONNECT_STORM
+  ACCESS_REAL_E2E ACCESS_FAIL_CLOSED ACCESS_POLICY_LIVE_UPDATE
+  BACKUP_RESTORE_REAL_FLEET CORRUPT_CURRENT_RESTORE_CONTRACT
+  SUPPORT_BUNDLE_REAL_E2E SUPPORT_BUNDLE_CONTENT SECRET_REDACTION
+  SHORTURL_REAL_E2E SHORTURL_SERVER_UPGRADE SHORTURL_RELEASE_GATE
+  STATUS_TRUTHFULNESS DOCTOR_TRUTHFULNESS EXTENDED_QUALIFICATION_SCRIPT
+  PROXY_CONFIGURATION_VERIFIED EGRESS_REAL_APPLICATION_ALLOW
+  EGRESS_GIT_POLICY_DENY_RECOVERY EGRESS_APT_POLICY_DENY_RECOVERY
+  PROXY_APPLICATION_PATH MULTI_OS_EGRESS_ALLOW_DENY EGRESS_REAL_E2E
+  CONNECTION_PER_SOURCE_LIMIT CONNECTION_TOTAL_LIMIT
+  CONNECTION_100 MULTI_HOST_CONNECTION_LOAD NOISY_NEIGHBOR_ISOLATION
+  CONNECTION_CHURN FAILURE_LOAD_RESOURCE_BOUND POST_FAILURE_RECOVERY
+  PORT_ALLOCATOR_CONCURRENCY ENROLLMENT_BURST NETWORK_FLAP_RECOVERY SIMULTANEOUS_ADMIN_MUTATION
+  LIVE_POLICY_MUTATION LIVE_BACKUP_CONSISTENCY TRAFFIC_DURING_BACKUP
+  BACKUP_LIVE_OPERATION REMOTE_ACCESS_PERFORMANCE_BASELINE
+  CONTROLLED_EGRESS_PERFORMANCE_BASELINE SERVER_RESOURCE_STABILITY
+  PERFORMANCE_BASELINE POLICY_SCALE_STABILITY SERVER_COMPONENT_RESTART
+  DOCS_FREE_OPERATOR_UX FIXED_TCP_REMOTE_SERVICE_REAL FIXED_TCP_POOL_SEPARATION
+  FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT
+  FIXED_TCP_REMOTE_SERVICE_QUALIFICATION SOAK_TEST EXTENDED_CLEANUP
+  RUN_ALL ORPHAN_TEST_CHECK SHA256SUMS SECRET_SCAN SOURCE_DIST_PARITY
+  RELEASE_MANIFEST_CROSSCHECK PUBLIC_METADATA_SCAN BUNDLE_PARITY TARGETED_TESTS
+  LINT_CI WINDOWS_CI MACOS_CI
+)
+
+pq_required_pass_gate_names() {
+  printf '%s\n' "${PROD_QUAL_MANDATORY_PASS_GATES[@]}"
+}
+
+# Read KEY=VALUE ledger entries from a file or stdin and report every required
+# PASS gate that is absent or has any status other than exactly PASS.
+pq_mandatory_gate_failures() {
+  local ledger="${1:-/dev/stdin}" line key value gate failures=0
+  local -A observed=()
+  while IFS= read -r line; do
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    observed["$key"]="$value"
+  done <"$ledger"
+  for gate in "${PROD_QUAL_MANDATORY_PASS_GATES[@]}"; do
+    value="${observed[$gate]:-}"
+    if [[ "$value" != PASS ]]; then
+      printf '%s\n' "${gate}=${value:-MISSING}"
+      failures=1
+    fi
+  done
+  return "$failures"
+}
+
 pq_failed_gates() {
-  grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" || true
+  { grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" || true
+    grep -E '^HEAD_UNCHANGED=NO$' "$PROD_QUAL_GATES" || true
+  }
+}
+
+# Convert child-process completion and immutable-source checks into the same
+# gate ledger consumed by the terminal qualification decision.
+pq_gate_from_rc() {
+  local gate="$1" rc="$2"
+  if [[ "$rc" == "0" ]]; then
+    pq_gate "$gate" PASS
+  else
+    pq_gate "$gate" FAIL
+  fi
+}
+
+# Record PASS only when every required command in a phase completed successfully.
+pq_gate_from_all_rcs() {
+  local gate="$1"
+  shift
+  local rc
+  for rc in "$@"; do
+    if [[ "$rc" != "0" ]]; then
+      pq_gate "$gate" FAIL
+      return 1
+    fi
+  done
+  pq_gate "$gate" PASS
+  return 0
+}
+
+# FILE holds `drlink show managed-host ID`.
+pq_managed_host_is_online() {
+  local host_id="$1" file="$2"
+  [[ -n "$host_id" ]] && grep -Eiq "^[[:space:]]*Host ID[[:space:]]*:[[:space:]]*${host_id}([^0-9a-zA-Z]|\$)" "$file" &&
+    grep -Eiq '^[[:space:]]*(Status|Connection|Agent)[[:space:]]*:[[:space:]]*(ONLINE|CONNECTED)\b' "$file"
+}
+
+# FILE holds `drlink show managed-hosts --json`; DIR has the client-mid.txt of every enrolled host of this run.
+# Each of them has to be online. One host that answers says nothing about the others.
+pq_fleet_is_online() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+wanted = {p.read_text().strip() for p in Path(sys.argv[1]).glob("*/client-mid.txt")} - {""}
+try:
+    text = Path(sys.argv[2]).read_text(encoding="utf-8")
+    hosts = json.loads(text[text.index("{"):text.rindex("}") + 1])["data"]
+    online = {h["id"] for h in hosts if str(h["status"]).upper() in ("ONLINE", "CONNECTED")}
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    raise SystemExit("the list of Managed Hosts cannot be read: %s" % exc)
+missing = sorted(m for m in wanted if m not in online)
+print("fleet: %d hosts, %d online" % (len(wanted), len(wanted) - len(missing)))
+if not wanted or missing:
+    raise SystemExit("not online: " + (", ".join(missing) or "this run enrolled no host"))
+PY
+}
+
+# At least one client of the matrix was rebooted itself, and none of them failed.
+pq_client_reboots_passed() {
+  [[ -f "$1" ]] && awk -F '\t' '$1 != "PLATFORM" && $5 == "PASS" {ok=1} $1 != "PLATFORM" && $5 == "FAIL" {bad=1} END {exit !(ok && !bad)}' "$1"
+}
+
+pq_check_resource_bounds() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+before = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+after = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+units_before, units_after = before.get("units") or {}, after.get("units") or {}
+if not units_before or set(units_before) != set(units_after):
+    raise SystemExit("resource samples do not contain the same units")
+if not any(unit.get("pid", 1) for unit in units_after.values()):
+    raise SystemExit("resource samples contain no running unit")
+for unit, old in units_before.items():
+    new = units_after[unit]
+    if old.get("pid") == 0 and new.get("pid") == 0:
+        continue  # not used by this Server, for example the frontend behind an existing web server
+    for key, threshold, additive in (("VmRSS", 2, 50000), ("fds", 1, 200), ("Threads", 1, 50)):
+        try:
+            prior = int(str(old[key]).split()[0])
+            current = int(str(new[key]).split()[0])
+        except (KeyError, ValueError, IndexError):
+            raise SystemExit("missing %s measurement for %s" % (key, unit))
+        if current > prior * threshold + additive:
+            raise SystemExit("%s bound exceeded for %s: %s -> %s" % (key, unit, prior, current))
+PY
+}
+
+# Remote script helper used by upgrade qualification; each unit is checked on
+# its own because systemctl is-active with several names is any-active.
+pq_runtime_health_check() {
+  local unit prefix="${1:-/tmp/drlink-runtime}"
+  drlink system diagnostics >"${prefix}-diagnostics.txt" 2>&1 || return 1
+  drlink show status >"${prefix}-status.txt" 2>&1 || return 1
+  for unit in drlink-server drlink-allocator drlink-access drlink-egress; do
+    systemctl is-active --quiet "$unit" || return 1
+  done
+  return 0
+}
+
+pq_record_head_unchanged() {
+  local expected="$1" actual="$2"
+  awk -F= '$1 != "HEAD_UNCHANGED"' "$PROD_QUAL_GATES" >"${PROD_QUAL_GATES}.tmp"
+  if [[ -n "$expected" && "$expected" == "$actual" ]]; then
+    printf 'HEAD_UNCHANGED=YES\n' >>"${PROD_QUAL_GATES}.tmp"
+    mv "${PROD_QUAL_GATES}.tmp" "$PROD_QUAL_GATES"
+    return 0
+  fi
+  printf 'HEAD_UNCHANGED=NO\n' >>"${PROD_QUAL_GATES}.tmp"
+  mv "${PROD_QUAL_GATES}.tmp" "$PROD_QUAL_GATES"
+  return 1
+}
+
+pq_record_reboot_recovery() {
+  local evidence_dir="$1" recovery_status=""
+  local recovery_file="$evidence_dir/fleet-reboot-recovery.env"
+  local clients_file="$evidence_dir/fleet-after-reboot.json" rc=0
+  if [[ -f "$recovery_file" ]]; then
+    recovery_status="$(grep -E '^FLEET_REBOOT_RECOVERY=' "$recovery_file" | tail -n1 | cut -d= -f2-)"
+  fi
+  if [[ "$recovery_status" == PASS && -f "$clients_file" ]]; then
+    pq_gate SERVER_REBOOT_RECOVERY PASS
+    # The reboot of the Server makes all of them connect again. That a client survives its own is another proof.
+    if pq_fleet_is_online "$evidence_dir" "$clients_file"; then pq_gate RECONNECT_STORM PASS; else pq_gate RECONNECT_STORM FAIL; rc=1; fi
+    if pq_client_reboots_passed "$evidence_dir/matrix.tsv"; then
+      pq_gate CLIENT_RESTART_RECOVERY PASS
+    elif grep -q $'\tFAIL' "$evidence_dir/matrix.tsv" 2>/dev/null; then
+      pq_gate CLIENT_RESTART_RECOVERY FAIL; rc=1
+    else
+      pq_gate CLIENT_RESTART_RECOVERY NOT_RUN; rc=1
+    fi
+    return "$rc"
+  fi
+  pq_note "matrix reboot recovery evidence missing/failed (status=${recovery_status:-absent})"
+  pq_gate SERVER_REBOOT_RECOVERY FAIL
+  pq_gate CLIENT_RESTART_RECOVERY FAIL
+  pq_gate RECONNECT_STORM FAIL
+  return 1
+}
+
+pq_record_matrix_reboot_recovery() {
+  local matrix_log="$1" evidence_dir="$2"
+  if [[ -f "$matrix_log" ]] && grep -q 'FLEET server reboot' "$matrix_log" 2>/dev/null; then
+    pq_record_reboot_recovery "$evidence_dir"
+    return $?
+  fi
+  pq_note "matrix has no server reboot heading and no additional reboot was run"
+  pq_gate SERVER_REBOOT_RECOVERY NOT_RUN
+  pq_gate CLIENT_RESTART_RECOVERY NOT_RUN
+  pq_gate RECONNECT_STORM NOT_RUN
+  return 1
 }
 
 pq_precheck_hosts() {

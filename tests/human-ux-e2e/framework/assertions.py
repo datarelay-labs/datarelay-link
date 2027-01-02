@@ -152,6 +152,15 @@ def expect_rc(
         )
 
 
+def expect_effective_result(output: str, expected: str) -> None:
+    """The result line of `test ...-access`; a Rule name or an explanation may hold the same word."""
+    expect_re(
+        output,
+        r"(?im)^\s*Effective Result\s*:\s*%s\s*$" % expected,
+        "the policy test result is not %s" % expected,
+    )
+
+
 def expect_no_mutation_claim(text: str) -> None:
     expect_re(
         text,

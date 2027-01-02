@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ConcurrencyError, ConfirmationRequired, ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 import drlink_control_cli as cli
 from drlink_v24_bundle import BundleError, apply_v24_plan, export_configuration_v24, prepare_v24_plan
@@ -154,6 +155,80 @@ class BundleStalePlanSafety(unittest.TestCase):
         self.plane.close()
         for key in ("FRP_DEPLOY_TEST_ROOT", "DRLINK_CONFIRM"):
             os.environ.pop(key, None)
+
+    def test_interrupt_during_server_apply_closes_transaction_and_restores_state(self):
+        import drlink_v24_bundle as bundle
+        plan = prepare_v24_plan(
+            self.plane,
+            """configurationBundle:
+  context: server
+  networkObjects:
+    - name: interrupted
+      type: ip
+      value: 192.0.2.88
+""",
+        )
+        with mock.patch.object(bundle, "_apply_one", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                apply_v24_plan(self.plane, plan, confirm=True)
+        self.assertFalse(self.plane.conn.in_transaction)
+        self.assertIsNone(self.plane.get_object("interrupted"))
+
+    def test_export_revision_and_rows_use_same_sqlite_snapshot(self):
+        import drlink_v24_bundle as bundle
+        initial=self.plane.current_revision()
+        writer=ControlPlane(self.tmp)
+        self.addCleanup(writer.close)
+        real_revision=self.plane.current_revision
+        def race():
+            revision=real_revision()
+            v24.set_network_object(writer,"new-after-revision-read",type="ip",value="192.0.2.60",oneshot=True)
+            return revision
+        with mock.patch.object(self.plane,"current_revision",side_effect=race):
+            captured=bundle.parse_v24_bundle(export_configuration_v24(self.plane))["body"]
+        self.assertEqual(captured["sourceRevision"],initial)
+        self.assertNotIn("new-after-revision-read",[r["name"] for r in captured.get("networkObjects",[])])
+        self.assertIsNotNone(self.plane.get_object("new-after-revision-read"))
+        self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_rollback_cli_refuses_concurrent_change_before_confirmation(self):
+        import drlink_v24_bundle as bundle
+        v24.set_network_object(self.plane,"office",type="ip",value="192.0.2.51",oneshot=True)
+        target_revision=self.plane.current_revision()
+        v24.set_network_object(self.plane,"office",type="ip",value="192.0.2.52",oneshot=True)
+        writer=ControlPlane(self.tmp)
+        self.addCleanup(writer.close)
+        def race(*args,**kw):
+            captured=export_configuration_v24(*args,**kw)
+            if kw.get("require_current_pending"):
+                v24.set_network_object(writer,"other-editor",type="ip",value="192.0.2.53",oneshot=True)
+            return captured
+        with mock.patch.object(bundle,"export_configuration_v24",side_effect=race), \
+                mock.patch.object(cli,"_approve_configuration_mutation") as confirm:
+            with self.assertRaisesRegex(ConcurrencyError,"REVISION_CONFLICT"):
+                cli._system_revision_rollback(self.plane,str(target_revision))
+            confirm.assert_not_called()
+        self.assertIsNotNone(self.plane.get_object("other-editor"))
+        self.assertEqual(self.plane._object_values(self.plane.get_object("office")["id"]),["192.0.2.52"])
+
+    def test_rollback_cli_cannot_report_stale_no_change(self):
+        import drlink_v24_bundle as bundle
+        v24.set_network_object(self.plane,"office",type="ip",value="192.0.2.51",oneshot=True)
+        target_revision=self.plane.current_revision()
+        writer=ControlPlane(self.tmp)
+        self.addCleanup(writer.close)
+        def race(*args,**kw):
+            captured=export_configuration_v24(*args,**kw)
+            if kw.get("require_current_pending"):
+                v24.set_network_object(writer,"later-only",type="ip",value="192.0.2.53",oneshot=True)
+            return captured
+        with mock.patch.object(bundle,"export_configuration_v24",side_effect=race), \
+                mock.patch.object(cli,"_approve_configuration_mutation") as confirm, redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(ConcurrencyError,"REVISION_CONFLICT"):
+                cli._system_revision_rollback(self.plane,str(target_revision))
+            confirm.assert_not_called()
+        self.assertNotIn("NO CHANGE",output.getvalue())
+        self.assertIsNotNone(self.plane.get_object("later-only"))
 
     def test_stale_no_change_plan_is_rejected_without_overwrite(self):
         v24.set_network_object(
@@ -364,7 +439,7 @@ class BundleStalePlanSafety(unittest.TestCase):
         v24.set_service_object(self.plane, 'ssh', type='tcp', port=22, oneshot=True)
         v24.set_access_rule(self.plane, 'remote', 'dual-stack', mode=mode,
                             source='any6', destination='dst', service='ssh',
-                            enabled=True, oneshot=True)
+                            enabled=True, oneshot=True, confirm=True,)
         self.plane.set_rule_source('remote', 'dual-stack', 'any4')
         v24.set_network_group(self.plane, 'peer-group', members=['peer'], oneshot=True)
         self.plane.set_rule_destination('remote', 'dual-stack', 'peer-group')
@@ -428,7 +503,7 @@ class BundleStalePlanSafety(unittest.TestCase):
                 destination="dst",
                 service="ssh",
                 enabled=True,
-                oneshot=True,
+                oneshot=True, confirm=True,
             )
 
         plan = prepare_v24_plan(
@@ -452,7 +527,7 @@ class BundleStalePlanSafety(unittest.TestCase):
 """,
         )
         self.assertFalse(plan.no_change)
-        self.assertEqual(plan.security_impact, [])
+        self.assertEqual(len(plan.security_impact), 1)  # one of two blocking Rules ends
 
         # Concurrent writer disables deny2 with confirmation → deny1 is now last blocker.
         v24.set_access_rule(
@@ -492,7 +567,7 @@ class BundleStalePlanSafety(unittest.TestCase):
             destination="dst",
             service="ssh",
             enabled=True,
-            oneshot=True,
+            oneshot=True, confirm=True,
         )
         plan = prepare_v24_plan(
             self.plane,

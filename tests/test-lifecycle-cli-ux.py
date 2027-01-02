@@ -112,7 +112,7 @@ class LifecycleCliUx(unittest.TestCase):
         self.assertNotIn("sudo drlink update product", text)
         self.assertIn("sudo drlink system update product", text)
         self.assertNotIn("sudo drlink manage", text)
-        self.assertNotIn("partial FRP client", text)
+        self.assertNotIn("partial Link Agent", text)
 
     def test_generated_recovery_guidance_uses_canonical_cli(self):
         windows_installer = (ROOT / "windows/install-client.ps1").read_text(encoding="utf-8")
@@ -126,7 +126,9 @@ class LifecycleCliUx(unittest.TestCase):
             self.assertNotIn("drlink status", text)
             self.assertIn("drlink show status", text)
         self.assertNotIn("drlink show info", windows_bootstrap)
-        self.assertIn("drlink system info", windows_bootstrap)
+        # The end of an enrollment shows the addresses itself and names the commands that stop and remove the Agent.
+        for command in ("drlink system pause", "drlink system resume", "drlink system uninstall"):
+            self.assertIn(command, windows_bootstrap)
         self.assertNotIn("sudo drlink show info", doctor)
         self.assertIn("sudo drlink system info", doctor)
         self.assertNotIn("Usage: drlink update", client_backend)
@@ -156,9 +158,17 @@ class LifecycleCliUx(unittest.TestCase):
         self.assertNotIn("server release command", text)
         self.assertIn("show managed-host <HOST>", text)
         self.assertIn("removes its record and reservations", text)
-        self.assertNotIn("FRP client removed locally", text)
+        self.assertNotIn("Link Agent removed locally", text)
         self.assertIn("unset managed-host <HOST>", text)
         self.assertNotIn("unset client <CLIENT>", text)
+
+    def test_lifecycle_interrupts_exit_without_python_tracebacks(self):
+        client = (ROOT / "tools/frp-client").read_text(encoding="utf-8")
+        common = (ROOT / "lib/frp-client-common.sh").read_text(encoding="utf-8")
+        self.assertIn("trap 'exit 130' INT", client)
+        lifecycle = common[common.index("frp_client_set_lifecycle_intent() {"):]
+        self.assertGreaterEqual(lifecycle.count("except KeyboardInterrupt:"), 3)
+        self.assertIn("The Agent is paused. Run: sudo drlink system resume", lifecycle)
 
     def test_lifecycle_helpers_under_test_root(self):
         with tempfile.TemporaryDirectory() as tmp:

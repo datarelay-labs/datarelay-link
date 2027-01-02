@@ -10,17 +10,20 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ConfirmationRequired, ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 from drlink_v24_bundle import (
     BundleError,
     apply_v24_plan,
     export_configuration_v24,
+    format_v24_plan,
     prepare_v24_plan,
 )
 
@@ -481,6 +484,55 @@ class BundleOmittedEnabledPreservation(unittest.TestCase):
 """,
         )
         self.assertTrue(no_change.no_change)
+
+    def test_bundle_narrows_legacy_multi_source_rule(self):
+        from drlink_v24_bundle import _rule_matches_desired
+        plane = mock.Mock()
+        plane._rule_view.return_value = {
+            "sources": ["src1", "any4"], "destinations": ["dst"],
+            "enabled": True, "expires_at": None,
+        }
+        plane.conn.execute.return_value.fetchone.return_value = None
+        self.assertFalse(_rule_matches_desired(
+            plane, "remote", {"id": "r1"},
+            {"source": "src1", "destination": "dst", "service": ""},
+        ))
+
+    def test_bundle_first_policy_mode_reports_what_it_opens(self):
+        """Without a policy everything is denied: an empty WHITELIST changes nothing, a BLACKLIST opens it."""
+        plan = prepare_v24_plan(
+            self.plane,
+            """configurationBundle:
+  context: server
+  remoteAccess:
+    mode: whitelist
+""",
+        )
+        self.assertFalse(any(x.get("access_broadened") for x in plan.structured_security_impact))
+        opened = prepare_v24_plan(self.plane, """configurationBundle:
+  context: server
+  remoteAccess:
+    mode: blacklist
+""")
+        self.assertTrue(any(x.get("requires_confirmation") and x.get("access_broadened")
+                            for x in opened.structured_security_impact))
+        review = format_v24_plan(plan)
+        self.assertIn("Before: mode=none enforcement=enabled", review)
+        self.assertIn("After:  mode=whitelist enforcement=enabled", review)
+
+    def test_bundle_canonicalizes_network_object_value_before_comparison(self):
+        v24.set_network_object(self.plane, "v6", type="ip", value="2001:db8::5", oneshot=True)
+        plan = prepare_v24_plan(
+            self.plane,
+            """configurationBundle:
+  context: server
+  networkObjects:
+    - name: v6
+      type: ip
+      value: 2001:DB8:0:0::5
+""",
+        )
+        self.assertTrue(plan.no_change)
 
         with self.assertRaises(BundleError):
             prepare_v24_plan(

@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane, ControlPlaneError
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
 import frp_mgmt_auth as MGMT
@@ -28,6 +29,16 @@ HOST_C = "database-prod"
 
 
 class ManagedHostReferenceSafety(unittest.TestCase):
+    def test_retired_control_plane_views_are_not_public_helpers(self):
+        for name in ("remove_client", "format_rulebase", "format_rule_impact", "format_published_service",
+                     "format_object", "format_object_group", "format_managed_endpoint", "shadow_analysis",
+                     "format_shadow"):
+            method = getattr(ControlPlane, name, None)
+            if method is not None:  # product_fixtures supplies legacy test-only helpers
+                self.assertIn("product_fixtures", method.__code__.co_filename, name)
+        # The authentication mutator remains live through drlink_control_cli.
+        self.assertTrue(hasattr(ControlPlane, "configure_ai_auth"))
+
     def setUp(self):
         self.server_tmp = tempfile.mkdtemp(prefix="drlink-p8b-srv-")
         self.agent_tmp = tempfile.mkdtemp(prefix="drlink-p8b-agt-")

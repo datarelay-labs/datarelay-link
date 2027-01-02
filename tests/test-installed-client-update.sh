@@ -22,7 +22,7 @@ write_runtime_fixture() {
   cat >"$tree/usr/local/bin/frpc" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = verify ]; then exit 0; fi
-if [ "${1:-}" = --version ]; then echo "frpc version 0.71.0"; exit 0; fi
+if [ "${1:-}" = --version ]; then echo "frpc version 0.72.1"; exit 0; fi
 exit 0
 EOF
   chmod 0755 "$tree/usr/local/bin/frpc"
@@ -318,53 +318,9 @@ pass "EXPLICIT_UPDATE_URL_IGNORED"
 pass "NO_EXTERNAL_UPDATE_DOWNLOAD"
 pass "SERVER_LOCAL_ORIGIN_REQUIRED"
 
-# Stable enrolled Agents still use the Server-local qualified artifact path.
-# A development artifact served to a stable install must fail closed before the
-# bundle is downloaded, with no public fallback.
-# shellcheck source=../VERSION
-. "$ROOT/VERSION"
-cp "$CLIENT/etc/drlink/version" "$WORKDIR/dev-version"
-python3 - "$CLIENT/etc/drlink/version" "$PROJECT_VERSION" <<'PY'
-import sys
-from pathlib import Path
-p = Path(sys.argv[1])
-ver = sys.argv[2]
-text = p.read_text().replace("RELEASE_CHANNEL=development", "RELEASE_CHANNEL=stable").replace("RELEASE_CHANNEL=dev", "RELEASE_CHANNEL=stable")
-text = text.replace("SOURCE_REF=main", "SOURCE_REF=v%s" % ver)
-p.write_text(text)
-PY
-unset FRP_CLIENT_UPDATE_URL FRP_CLIENT_UPDATE_METADATA_URL
-stable_urls="$(
-  FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
-    bash -c '. "$FRP_CLIENT_LIB"; printf "%s\\n%s\\n" "$FRP_CLIENT_UPDATE_URL" "$FRP_CLIENT_UPDATE_METADATA_URL"'
-)"
-grep -q "/v${PROJECT_VERSION}/dist/bootstrap-client.sh" <<<"$stable_urls" || fail "stable default artifact URL mutable"
-grep -q "/v${PROJECT_VERSION}/SHA256SUMS" <<<"$stable_urls" || fail "stable default metadata URL mutable"
-pass "STABLE_IMMUTABLE_DEFAULT_URLS"
-
-: >"$MOCK_CURL_LOG"
-if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
-  "$CLIENT/usr/local/bin/frp-client" update --check \
-  >"$WORKDIR/stable-check.out" 2>"$WORKDIR/stable-check.err"; then
-  fail "stable expected channel must not accept a dev Server-local candidate"
-fi
-grep -q "/artifacts/manifest.json" "$MOCK_CURL_LOG" || fail "stable Server-local manifest not fetched"
-if grep -Eq 'raw\.githubusercontent\.com|/dist/bootstrap-client\.sh' "$MOCK_CURL_LOG"; then
-  fail "stable mismatch fell back to public update path"
-fi
-grep -Eqi 'does not match installed channel|channel.*stable|RELEASE_IDENTITY_MISMATCH|INTEGRITY_FAILED' \
-  "$WORKDIR/stable-check.out" "$WORKDIR/stable-check.err" ||
-  fail "stable/dev Server-local candidate mismatch not reported"
-assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
-cp "$WORKDIR/dev-version" "$CLIENT/etc/drlink/version"
-export FRP_CLIENT_UPDATE_URL="https://updates.example.test/main/dist/bootstrap-client.sh"
-export FRP_CLIENT_UPDATE_METADATA_URL="https://updates.example.test/main/SHA256SUMS"
-pass "STABLE_SERVER_LOCAL_CHANNEL_GUARD"
-
 # Enrolled Agent updates must prefer the DRLink Server-local qualified artifact
 # endpoint, verify it with the persisted allocator CA, and never fall back to
 # public GitHub when the Server-local path is unavailable or inconsistent.
-cp "$REMOTE/bootstrap-client.sh" "$WORKDIR/explicit-bundle"
 LOCAL_SRC="$WORKDIR/server-local-src"
 frp_test_copy_repo_tree "$ROOT" "$LOCAL_SRC"
 LOCAL_REF=1234567890abcdef1234567890abcdef12345678
@@ -380,10 +336,15 @@ d["source_head"] = ref
 p.write_text(json.dumps(d, indent=2) + "\n")
 PY
 python3 "$LOCAL_SRC/scripts/build-bundles.py" >/dev/null
-cp "$LOCAL_SRC/dist/bootstrap-client.sh" "$REMOTE/bootstrap-client.sh"
-LOCAL_SHA="$(sha "$REMOTE/bootstrap-client.sh")"
-printf '%s  agent/bootstrap-client.sh\n' "$LOCAL_SHA" >"$REMOTE/SHA256SUMS"
-python3 - "$REMOTE/manifest.json" "$LOCAL_REF" "$LOCAL_SHA" <<'PY'
+LOCAL_BUNDLE="$WORKDIR/local-bundle"
+cp "$LOCAL_SRC/dist/bootstrap-client.sh" "$LOCAL_BUNDLE"
+LOCAL_SHA="$(sha "$LOCAL_BUNDLE")"
+# serve_qualified [SHA]: the material of the Server, whose three parts agree unless another SHA is given.
+serve_qualified() {
+  set -- "${1:-$LOCAL_SHA}"
+  cp "$LOCAL_BUNDLE" "$REMOTE/bootstrap-client.sh"
+  printf '%s  agent/bootstrap-client.sh\n' "$1" >"$REMOTE/SHA256SUMS"
+  python3 - "$REMOTE/manifest.json" "$LOCAL_REF" "$1" <<'PY'
 import json, sys
 from pathlib import Path
 out, ref, sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -404,6 +365,8 @@ out.write_text(json.dumps({
     }],
 }, indent=2) + "\n")
 PY
+}
+serve_qualified
 unset FRP_CLIENT_UPDATE_URL FRP_CLIENT_UPDATE_METADATA_URL FRP_EXPECTED_SOURCE_REF \
   FRP_EXPECTED_RELEASE_CHANNEL FRP_RELEASE_CHANNEL FRP_CLIENT_UPDATE_SHA256 \
   FRP_RELEASE_SHA256SUMS_FILE
@@ -456,6 +419,45 @@ if grep -q 'raw.githubusercontent.com' "$MOCK_CURL_LOG"; then
   fail "server-local check fell back to public GitHub"
 fi
 pass "SERVER_LOCAL_CLIENT_UPDATE_CHECK"
+
+# Stable enrolled Agents still use the Server-local qualified artifact path.
+# A development artifact served to a stable install must fail closed before the
+# bundle is downloaded, with no public fallback.
+# shellcheck source=../VERSION
+. "$ROOT/VERSION"
+cp "$CLIENT/etc/drlink/version" "$WORKDIR/dev-version"
+python3 - "$CLIENT/etc/drlink/version" "$PROJECT_VERSION" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+ver = sys.argv[2]
+text = p.read_text().replace("RELEASE_CHANNEL=development", "RELEASE_CHANNEL=stable").replace("RELEASE_CHANNEL=dev", "RELEASE_CHANNEL=stable")
+text = text.replace("SOURCE_REF=main", "SOURCE_REF=v%s" % ver)
+p.write_text(text)
+PY
+stable_urls="$(
+  FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+    bash -c '. "$FRP_CLIENT_LIB"; printf "%s\\n%s\\n" "$FRP_CLIENT_UPDATE_URL" "$FRP_CLIENT_UPDATE_METADATA_URL"'
+)"
+grep -q "/v${PROJECT_VERSION}/dist/bootstrap-client.sh" <<<"$stable_urls" || fail "stable default artifact URL mutable"
+grep -q "/v${PROJECT_VERSION}/SHA256SUMS" <<<"$stable_urls" || fail "stable default metadata URL mutable"
+pass "STABLE_IMMUTABLE_DEFAULT_URLS"
+
+: >"$MOCK_CURL_LOG"
+if FRP_CLIENT_LIB="$CLIENT/usr/local/lib/drlink/frp-client-common.sh" \
+  "$CLIENT/usr/local/bin/frp-client" update --check \
+  >"$WORKDIR/stable-check.out" 2>"$WORKDIR/stable-check.err"; then
+  fail "stable expected channel must not accept a dev Server-local candidate"
+fi
+grep -q "/artifacts/manifest.json" "$MOCK_CURL_LOG" || fail "stable Server-local manifest not fetched"
+if grep -q 'bootstrap-client\.sh' "$MOCK_CURL_LOG"; then
+  fail "stable mismatch downloaded a bundle"
+fi
+grep -q 'channel development does not match installed channel stable' "$WORKDIR/stable-check.err" ||
+  { cat "$WORKDIR/stable-check.err" >&2; fail "stable/dev Server-local candidate mismatch not reported"; }
+assert_preserved_state "$CLIENT" "$WORKDIR/runtime.before"
+cp "$WORKDIR/dev-version" "$CLIENT/etc/drlink/version"
+pass "STABLE_SERVER_LOCAL_CHANNEL_GUARD"
 
 : >"$MOCK_CURL_LOG"
 : >"$FRP_CLIENT_HOOK_LOG"
@@ -593,49 +595,46 @@ if grep -q "raw.githubusercontent.com" "$MOCK_CURL_LOG"; then
 fi
 pass "SERVER_LOCAL_MISSING_MANIFEST_FAIL_CLOSED"
 
-cp "$WORKDIR/explicit-bundle" "$REMOTE/bootstrap-client.sh"
-printf '%s  dist/bootstrap-client.sh\n' "$B_SHA" >"$REMOTE/SHA256SUMS"
 export FRP_CLIENT_UPDATE_URL="https://updates.example.test/main/dist/bootstrap-client.sh"
 export FRP_CLIENT_UPDATE_METADATA_URL="https://updates.example.test/main/SHA256SUMS"
 
-# Integrity failures occur before any live replacement.
+# Integrity failures occur before any live replacement. Each case changes one thing of material that is accepted.
 LIVE_SHA="$(sha "$CLIENT/usr/local/bin/drlink")"
-cp "$REMOTE/bootstrap-client.sh" "$WORKDIR/valid-bundle"
-printf '\n# tampered\n' >>"$REMOTE/bootstrap-client.sh"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/tamper.out" 2>"$WORKDIR/tamper.err"; then
-  fail "tampered artifact accepted"
-fi
-grep -q 'INTEGRITY_FAILED' "$WORKDIR/tamper.out" "$WORKDIR/tamper.err" || fail "tamper failure class"
+serve_qualified
+"$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/control.out" 2>"$WORKDIR/control.err" \
+  || { cat "$WORKDIR/control.err" >&2; fail "unchanged qualified material refused"; }
 assert_management_unchanged "$CLIENT" "$LIVE_SHA"
+pass "UNCHANGED_MATERIAL_ACCEPTED"
+
+refused_update() {
+  local name="$1" reason="$2"
+  if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/$name.out" 2>"$WORKDIR/$name.err"; then
+    fail "$name: accepted"
+  fi
+  grep -q 'INTEGRITY_FAILED' "$WORKDIR/$name.out" "$WORKDIR/$name.err" || fail "$name: failure class"
+  grep -qF "$reason" "$WORKDIR/$name.err" || { cat "$WORKDIR/$name.err" >&2; fail "$name: refused for another reason"; }
+  assert_management_unchanged "$CLIENT" "$LIVE_SHA"
+}
+
+printf '\n# tampered\n' >>"$REMOTE/bootstrap-client.sh"
+refused_update tampered-bundle 'failed SHA256 verification'
 pass "TAMPERED_ARTIFACT"
 
-cp "$WORKDIR/valid-bundle" "$REMOTE/bootstrap-client.sh"
-printf '%s  dist/bootstrap-client.sh\n' "$A_SHA" >"$REMOTE/SHA256SUMS"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/wrong-metadata.out" 2>"$WORKDIR/wrong-metadata.err"; then
-  fail "wrong metadata accepted"
-fi
-grep -q 'INTEGRITY_FAILED' \
-  "$WORKDIR/wrong-metadata.out" "$WORKDIR/wrong-metadata.err" \
-  || fail "wrong metadata failure class missing"
-assert_management_unchanged "$CLIENT" "$LIVE_SHA"
+serve_qualified "$A_SHA"
+refused_update sha-of-another-bundle 'failed SHA256 verification'
 pass "SHA256_MISMATCH"
+
+serve_qualified
+printf '%s  dist/bootstrap-client.sh\n' "$LOCAL_SHA" >"$REMOTE/SHA256SUMS"
+refused_update sums-of-another-file 'does not contain agent/bootstrap-client.sh'
 pass "WRONG_METADATA_REJECTED"
 
-printf '%s  dist/bootstrap-client.sh\n' 'not-a-sha256' >"$REMOTE/SHA256SUMS"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/malformed-sha.out" 2>"$WORKDIR/malformed-sha.err"; then
-  fail "malformed SHA256 accepted"
-fi
-grep -q 'INTEGRITY_FAILED' "$WORKDIR/malformed-sha.out" "$WORKDIR/malformed-sha.err" \
-  || fail "malformed SHA256 failure class"
-assert_management_unchanged "$CLIENT" "$LIVE_SHA"
+printf '%s  agent/bootstrap-client.sh\n' 'not-a-sha256' >"$REMOTE/SHA256SUMS"
+refused_update malformed-sha 'malformed SHA256'
 pass "MALFORMED_SHA256_REJECTED"
 
 rm -f "$REMOTE/SHA256SUMS"
-if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/missing-metadata.out" 2>"$WORKDIR/missing-metadata.err"; then
-  fail "missing metadata accepted"
-fi
-grep -q 'INTEGRITY_FAILED' "$WORKDIR/missing-metadata.out" "$WORKDIR/missing-metadata.err" || fail "missing metadata failure class"
-assert_management_unchanged "$CLIENT" "$LIVE_SHA"
+refused_update missing-metadata 'failed to download Server-local update integrity metadata'
 pass "MISSING_METADATA_REJECTED"
 
 export FRP_CLIENT_UPDATE_URL="http://updates.example.test/main/dist/bootstrap-client.sh"
@@ -661,7 +660,7 @@ assert_management_unchanged "$CLIENT" "$LIVE_SHA"
 pass "MALFORMED_OVERRIDE_IGNORED_NO_EXTERNAL_DOWNLOAD"
 
 export FRP_CLIENT_UPDATE_URL="https://updates.example.test/main/dist/bootstrap-client.sh"
-printf '%s  dist/bootstrap-client.sh\n' "$B_SHA" >"$REMOTE/SHA256SUMS"
+serve_qualified
 export MOCK_CURL_FAIL_ARTIFACT=1
 if "$CLIENT/usr/local/bin/drlink" system update product >"$WORKDIR/download.out" 2>"$WORKDIR/download.err"; then
   fail "artifact download failure accepted"

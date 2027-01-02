@@ -202,6 +202,13 @@ class OAuthCimdSsrfTests(unittest.TestCase):
         socket.create_connection = _cc  # type: ignore
         self.addCleanup(lambda: setattr(socket, "create_connection", real_cc))
 
+    def _refused_before_connecting(self, uri):
+        """The address itself is the reason, and nothing was connected to."""
+        with mock.patch("socket.create_connection", side_effect=OSError("must not connect")) as connect:
+            with self.assertRaisesRegex(ControlPlaneError, "not allowed", msg=uri):
+                self.plane._fetch_cimd_document(uri)
+        connect.assert_not_called()
+
     def test_rejects_literal_private_loopback_linklocal_metadata(self):
         blocked = [
             "https://127.0.0.1/meta.json",
@@ -211,10 +218,19 @@ class OAuthCimdSsrfTests(unittest.TestCase):
             "https://[::1]/meta.json",
             "https://[fe80::1]/meta.json",
             "https://[fc00::1]/meta.json",
+            "https://[::ffff:127.0.0.1]/meta.json",
+            "https://100.64.1.1/meta.json",
+            "https://172.16.0.1/meta.json",
+            "https://0.0.0.0/meta.json",
         ]
         for uri in blocked:
-            with self.assertRaises(ControlPlaneError, msg=uri):
-                self.plane._fetch_cimd_document(uri)
+            with self.subTest(uri=uri):
+                self._refused_before_connecting(uri)
+        # A public address is not refused by the same check: it reaches the connection.
+        with mock.patch("socket.create_connection", side_effect=OSError("no network")) as connect, \
+                self.assertRaises(ControlPlaneError):
+            self.plane._fetch_cimd_document("https://1.1.1.1/meta.json")
+        connect.assert_called()
 
     def test_rejects_identifier_edge_whitespace_and_controls_without_normalizing(self):
         base = REQUESTED_CIMD_URL
@@ -282,14 +298,13 @@ class OAuthCimdSsrfTests(unittest.TestCase):
             self.plane._cimd_resolve_validated_ips("cimd.test")
         self.assertIn("not allowed", str(ctx.exception).lower())
         # Must not return the filtered public-only subset.
-        with self.assertRaises(ControlPlaneError):
-            self.plane._fetch_cimd_document(REQUESTED_CIMD_URL)
+        self._refused_before_connecting(REQUESTED_CIMD_URL)
 
     def test_rejects_resolved_private_or_special_addresses(self):
         for peer in ("127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "fe80::2", "100.64.1.1"):
             self.plane._cimd_resolve_validated_ips = lambda host, p=peer: [p]  # type: ignore
-            with self.assertRaises(ControlPlaneError, msg=peer):
-                self.plane._fetch_cimd_document(REQUESTED_CIMD_URL)
+            with self.subTest(peer=peer):
+                self._refused_before_connecting(REQUESTED_CIMD_URL)
 
     def test_malformed_resolver_address_is_skipped_but_valid_candidate_is_kept(self):
         import socket

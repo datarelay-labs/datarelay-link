@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# First-time guided installer / frp-client prompt coverage.
+# First-time guided installer prompt coverage.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
-trap 'frp_reset_test_input; rm -rf "$WORKDIR"' EXIT
+reset_test_input_fixture() { rm -f "$(frp_test_input_path)"; }
+trap 'reset_test_input_fixture; rm -rf "$WORKDIR"' EXIT
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
@@ -20,15 +21,23 @@ need() {
 }
 
 # --- Guidance text ----------------------------------------------------------
-frp_ux_print_all_guidance >"$WORKDIR/guide.out"
+{
+  frp_ux_intro
+  frp_ux_enrollment_help
+  frp_ux_service_id_help ssh
+  frp_ux_target_host_help
+  for preset in ssh http https custom; do frp_ux_target_port_help "$preset"; done
+  frp_ux_add_service_menu
+  frp_ux_empty_services_help
+  frp_ux_configured_services_help
+} >"$WORKDIR/guide.out"
 need "$WORKDIR/guide.out" 'Enrollment Code' 'enrollment heading'
 need "$WORKDIR/guide.out" 'sudo drlink set enrollment' 'enrollment source command'
 grep -qE 'sudo drlink (create zero-touch|create enrollment|set enrollment|set client)' \
   "$WORKDIR/guide.out" || fail "enrollment alternate command"
 need "$WORKDIR/guide.out" 'short-lived' 'short-lived enrollment'
 need "$WORKDIR/guide.out" 'not stored' 'code not stored'
-need "$WORKDIR/guide.out" 'not the FRP token' 'not the FRP token'
-need "$WORKDIR/guide.out" 'Press Enter to accept the default' 'bracket defaults'
+need "$WORKDIR/guide.out" 'not the Link Control token' 'not the Link Control token'
 need "$WORKDIR/guide.out" 'Service ID' 'service id heading'
 need "$WORKDIR/guide.out" 'lowercase and case-insensitive' 'service id case'
 need "$WORKDIR/guide.out" 'public port' 'service id persistence'
@@ -51,13 +60,13 @@ pass "guided field explanations"
 # --- Defaults: SSH / HTTP / HTTPS ------------------------------------------
 run_preset() {
   local input="$1" outfile="$2"
-  frp_reset_test_input
+  reset_test_input_fixture
   export FRP_CLIENT_TEST_INPUT="$input"
   local payload=""
   frp_ux_prompt_new_service payload >"$WORKDIR/preset.out" 2>"$WORKDIR/preset.err"
   printf '%s\n' "$payload" >"$outfile"
   unset FRP_CLIENT_TEST_INPUT
-  frp_reset_test_input
+  reset_test_input_fixture
 }
 
 run_preset $'1\n\n\n\n\n' "$WORKDIR/ssh.json"
@@ -119,7 +128,7 @@ pass "Custom TCP prompt"
 # --- Initial onboarding requires at least one service --------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 export FRP_CLIENT_TEST_INPUT=$'3\n'
 if collect_services_interactive >"$WORKDIR/mgmt.out" 2>"$WORKDIR/mgmt.err"; then
   fail "empty-menu cancel should exit non-zero"
@@ -128,25 +137,25 @@ fi
   || fail "management-only install option must be removed"
 grep -qi 'Cancelled' "$WORKDIR/mgmt.out" "$WORKDIR/mgmt.err" || fail "cancel message missing"
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "management-only initial onboarding removed"
 
 # --- Cancel from empty menu -----------------------------------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 export FRP_CLIENT_TEST_INPUT=$'3\n'
 if collect_services_interactive >"$WORKDIR/cancel.out" 2>"$WORKDIR/cancel.err"; then
   fail "cancel should exit non-zero"
 fi
 grep -qi 'Cancelled' "$WORKDIR/cancel.out" "$WORKDIR/cancel.err" || fail "cancel message missing"
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "empty-menu cancel"
 # --- Install confirmation: No returns to menu ------------------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 # empty menu -> default add; SSH with defaults; Install; No; Cancel
 export FRP_CLIENT_TEST_INPUT=$'\n1\n\n\n\n\n3\nn\n4\n'
 if collect_services_interactive >"$WORKDIR/noconfirm.out" 2>"$WORKDIR/noconfirm.err"; then
@@ -157,19 +166,19 @@ grep -q 'assigned automatically' "$WORKDIR/noconfirm.out" || fail "auto port on 
 grep -q 'Returning to the service configuration menu' "$WORKDIR/noconfirm.out" || fail "No did not return to menu"
 [[ "$(services_count)" == "1" ]] || fail "No should keep configured services"
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "install confirmation No returns to menu"
 
 # --- Install confirmation Yes proceeds -------------------------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 export FRP_CLIENT_TEST_INPUT=$'\n1\n\n\n\n\n3\nY\n'
 if ! collect_services_interactive >"$WORKDIR/yes.out" 2>"$WORKDIR/yes.err"; then
   fail "Yes should complete collect_services_interactive"
 fi
 grep -q 'Ready to install' "$WORKDIR/yes.out" || fail "summary before yes"
-grep -q 'install FRP v0.71.0' "$WORKDIR/yes.out" || fail "frp version in summary"
+grep -q 'install Relay Engine (FRP) v0.72.1' "$WORKDIR/yes.out" || fail "frp version in summary"
 grep -q 'Public port : assigned automatically' "$WORKDIR/yes.out" || fail "public port automatic"
 [[ "$(services_count)" == "1" ]] || fail "yes count"
 python3 - "$SERVICES_FILE" <<'PY' || fail "yes ssh payload"
@@ -180,7 +189,7 @@ assert data[0]['local_ip']=='127.0.0.1'
 assert int(data[0]['local_port'])==22
 PY
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "install confirmation Yes proceeds"
 
 # --- Completion screen -----------------------------------------------------
@@ -188,66 +197,19 @@ cat >"$WORKDIR/done-services.json" <<'EOF'
 [{"id":"ssh","name":"SSH","preset":"ssh","local_ip":"127.0.0.1","local_port":22,"remote_port":6002}]
 EOF
 print_complete "203.0.113.10" "$WORKDIR/done-services.json" >"$WORKDIR/complete.out"
-need "$WORKDIR/complete.out" 'Data Relay Link Installation Complete' 'complete header'
-need "$WORKDIR/complete.out" 'Your Data Relay Link Agent is running successfully' 'success line'
-need "$WORKDIR/complete.out" 'Local target : 127.0.0.1:22' 'complete target'
-need "$WORKDIR/complete.out" 'Public port  : 6002' 'complete public'
+need "$WORKDIR/complete.out" 'Data Relay Link Agent setup complete.' 'complete header'
+need "$WORKDIR/complete.out" 'Agent  : Installed' 'agent state'
 need "$WORKDIR/complete.out" 'ssh -p 6002 <username>@203.0.113.10' 'complete ssh'
-need "$WORKDIR/complete.out" 'sudo drlink' 'complete drlink'
-need "$WORKDIR/complete.out" 'sudo drlink' 'complete manage'
-need "$WORKDIR/complete.out" 'sudo drlink show status' 'complete status'
-need "$WORKDIR/complete.out" 'sudo drlink system info' 'complete info'
+need "$WORKDIR/complete.out" 'are managed on the Server' 'who manages it'
+need "$WORKDIR/complete.out" 'sudo drlink system pause' 'how to stop it'
+need "$WORKDIR/complete.out" 'sudo drlink system uninstall' 'how to remove it'
 pass "installation complete screen"
 
-# --- Apply summary ---------------------------------------------------------
-python3 - "$WORKDIR" <<'PY'
-import json, sys
-from pathlib import Path
-wd = Path(sys.argv[1])
-cur = {
-  "schema_version": 1,
-  "frp_server": "203.0.113.10",
-  "services": {
-    "ssh": {"id":"ssh","local_ip":"127.0.0.1","local_port":22,"remote_port":6002,"enabled":True,"preset":"ssh"}
-  }
-}
-cand = json.loads(json.dumps(cur))
-cand["services"]["grafana"] = {"id":"grafana","local_ip":"127.0.0.1","local_port":3000,"enabled":True,"preset":"custom"}
-(wd/"cur.json").write_text(json.dumps(cur)+"\n")
-(wd/"cand.json").write_text(json.dumps(cand)+"\n")
-PY
-frp_ux_print_apply_summary "$WORKDIR/cur.json" "$WORKDIR/cand.json" >"$WORKDIR/apply.out"
-need "$WORKDIR/apply.out" 'Ready to apply' 'apply heading'
-need "$WORKDIR/apply.out" '+ grafana' 'pending add'
-need "$WORKDIR/apply.out" 'public port: assigned automatically' 'apply auto port'
-need "$WORKDIR/apply.out" 'will restart the Data Relay Link Agent' 'restart warning'
-pass "apply confirmation summary"
-
-python3 - "$WORKDIR" <<'PY'
-import json, sys
-from pathlib import Path
-wd = Path(sys.argv[1])
-cur = {
-  "schema_version": 1,
-  "frp_server": "203.0.113.10",
-  "services": {
-    "ssh": {"id":"ssh","name":"SSH","local_ip":"127.0.0.1","local_port":22,"remote_port":6002,"enabled":True,"preset":"ssh"}
-  }
-}
-cand = json.loads(json.dumps(cur))
-cand["services"]["ssh"]["name"] = "ssh"
-(wd/"name-cur.json").write_text(json.dumps(cur)+"\n")
-(wd/"name-cand.json").write_text(json.dumps(cand)+"\n")
-PY
-frp_state_diff "$WORKDIR/name-cur.json" "$WORKDIR/name-cand.json" >"$WORKDIR/name-pending.out"
-frp_ux_print_apply_summary "$WORKDIR/name-cur.json" "$WORKDIR/name-cand.json" >"$WORKDIR/name-apply.out"
-need "$WORKDIR/name-pending.out" 'Display name: SSH -> ssh' 'pending name'
-need "$WORKDIR/name-apply.out" 'Display name: SSH -> ssh' 'apply name'
-if grep -A2 '^Changes:' "$WORKDIR/name-apply.out" | grep -q '(none)'; then
-  fail "apply Changes=(none) for a name-only pending change"
-fi
-need "$WORKDIR/name-apply.out" 'local connection information only' 'local-only apply copy'
-pass "pending and apply diffs agree for name-only"
+# The name for people first, the address of the Server as the way that always works.
+print_complete "203.0.113.10" "$WORKDIR/done-services.json" "access.example.com" >"$WORKDIR/complete-name.out"
+need "$WORKDIR/complete-name.out" 'ssh -p 6002 <username>@access.example.com' 'preferred host'
+need "$WORKDIR/complete-name.out" 'also reached as 203.0.113.10' 'fallback host'
+pass "FRESH_INSTALL_OUTPUT_MATCHES_INFO"
 
 echo
 echo "GUIDED_UX_TEST=PASS"

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+fail() { echo "FAIL $1" >&2; exit 1; }
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -41,11 +42,11 @@ SECRET="$TICKET"
 python3 "$ROOT/tools/frp-enrollments" >"$WORK/list.out"
 grep -q 'ID.*TYPE.*LABEL.*CREATED.*EXPIRES.*STATE' "$WORK/list.out"
 grep -qE "${ID}[[:space:]]+zero-touch[[:space:]]+pending-a.*pending" "$WORK/list.out"
-! grep -Fq "$SECRET" "$WORK/list.out"
+! grep -Fq "$SECRET" "$WORK/list.out" || fail "the enrollment list shows the locator"
 python3 "$ROOT/tools/frp-enrollment-revoke" "$ID" >"$WORK/revoke.out"
 python3 "$ROOT/tools/frp-enrollments" >"$WORK/revoked.out"
 grep -qE "${ID}[[:space:]]+zero-touch.*revoked" "$WORK/revoked.out"
-! grep -Fq "$SECRET" "$WORK/revoked.out"
+! grep -Fq "$SECRET" "$WORK/revoked.out" || fail "the list shows the locator of a revoked enrollment"
 python3 - "$TREE/var/lib/drlink/bootstrap/$ID.json" <<'PY'
 import json,sys
 r=json.load(open(sys.argv[1]))

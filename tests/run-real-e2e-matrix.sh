@@ -8,6 +8,7 @@ RUN_ID="${FRP_E2E_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${FRP_E2E_MATRIX_OUT:-$ROOT/e2e-reports/matrix-$RUN_ID}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
+source "$ROOT/tests/lib/e2e-restore-verification.sh"
 # Resolve once from the configured owner role before any actual operation.
 frp_resolve_owner_target || exit 2
 # Authorize the orchestrator itself, before any SSH or fleet operation.
@@ -159,19 +160,27 @@ if [[ "$INCLUDE_FLEET" == "1" && "$first_linux" -eq 0 ]]; then
 
   note "==== FLEET server reboot ===="
   set +e
+  # An answer after 'reboot' is no proof of one: only another boot ID is.
+  boot_id_before="$(ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'cat /proc/sys/kernel/random/boot_id')"
+  boot_id_after=""
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo reboot' || true
-  for i in $(seq 1 36); do
-    if ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'hostname' >/dev/null 2>&1; then break; fi
+  for i in $(seq 1 60); do
+    boot_id_after="$(ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null)"
+    if [[ -n "$boot_id_before" && -n "$boot_id_after" && "$boot_id_after" != "$boot_id_before" ]]; then break; fi
     sleep 5
   done
+  rebooted=0
+  [[ -n "$boot_id_before" && -n "$boot_id_after" && "$boot_id_after" != "$boot_id_before" ]] && rebooted=1
+  note "FLEET_SERVER_REBOOTED=$([[ "$rebooted" == 1 ]] && echo PASS || echo FAIL) before=${boot_id_before:-unknown} after=${boot_id_after:-unknown}"
 
   # Bounded external recovery check using retained per-profile evidence.
+  external_ssh_after_reboot=0
   if [[ "${#fleet_profiles[@]}" -gt 0 ]]; then
     first_profile="${fleet_profiles[0]}"
     first_port="$(cat "$OUT_ROOT/$first_profile/ssh-public-port.txt")"
     first_user="$(cat "$OUT_ROOT/$first_profile/ssh-user.txt")"
     for i in $(seq 1 24); do
-      if ssh "${SSH_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i "$SSH_KEY" -p "$first_port" "$first_user@$SERVER_IP" 'hostname' >/dev/null 2>&1; then break; fi
+      if ssh "${SSH_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i "$SSH_KEY" -p "$first_port" "$first_user@$SERVER_IP" 'hostname' >/dev/null 2>&1; then external_ssh_after_reboot=1; break; fi
       sleep 5
     done
   fi
@@ -179,10 +188,11 @@ if [[ "$INCLUDE_FLEET" == "1" && "$first_linux" -eq 0 ]]; then
   set +e
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink show managed-hosts; sudo /usr/local/bin/drlink system diagnostics' | tee "$OUT_ROOT/fleet-after-reboot.txt"
   fleet_reboot_cli_rc=${PIPESTATUS[0]}
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink show managed-hosts --json' >"$OUT_ROOT/fleet-after-reboot.json" || fleet_reboot_cli_rc=1
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "sudo python3 -c \"import json,sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute('SELECT client_id,name,public_port FROM published_services WHERE released=0 ORDER BY client_id,name').fetchall(); print(json.dumps(rows))\"" >"$OUT_ROOT/fleet-ports-after-reboot.json"
   fleet_ports_rc=$?
   set -uo pipefail
-  if [[ "$fleet_reboot_cli_rc" -eq 0 && "$fleet_ports_rc" -eq 0 ]] && cmp -s "$OUT_ROOT/fleet-ports-before-reboot.json" "$OUT_ROOT/fleet-ports-after-reboot.json"; then
+  if [[ "$rebooted" == 1 && "$external_ssh_after_reboot" == 1 && "$fleet_reboot_cli_rc" -eq 0 && "$fleet_ports_rc" -eq 0 ]] && cmp -s "$OUT_ROOT/fleet-ports-before-reboot.json" "$OUT_ROOT/fleet-ports-after-reboot.json"; then
     echo "FLEET_REBOOT_RECOVERY=PASS" | tee "$OUT_ROOT/fleet-reboot-recovery.env"
     note "FLEET_REBOOT_RECOVERY=PASS"
   else
@@ -258,22 +268,27 @@ PY
   # Fleet backup/restore once using canonical control-plane mutation evidence.
   note "==== FLEET backup/restore ===="
   set +e
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink unset network-object matrix-restore-marker >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-backup.txt"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink unset network-object matrix-restore-marker >/dev/null 2>&1 || true; sudo rm -f /var/lib/drlink/backups/matrix-fleet-backup.tar.gz; sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-backup.txt"
   backup_rc=${PIPESTATUS[0]}
   note "FLEET_BACKUP_RC=$backup_rc"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink set network-object matrix-restore-marker type ip value 198.51.100.22' | tee "$OUT_ROOT/fleet-mutate.txt"
   mutate_rc=${PIPESTATUS[0]}
-  cat "$ROOT/tools/frp-restore" | ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo tee /tmp/frp-restore >/dev/null && sudo chmod 755 /tmp/frp-restore'
-  cat "$ROOT/tools/frp-backup" | ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo tee /tmp/frp-backup >/dev/null && sudo chmod 755 /tmp/frp-backup'
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo python3 /tmp/frp-restore /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-restore.txt"
+  # The restore of the installed product, not a copy without the modules beside it.
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo python3 /usr/local/lib/drlink/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-restore.txt"
   restore_rc=${PIPESTATUS[0]}
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" '! sudo /usr/local/bin/drlink show network-object matrix-restore-marker >/dev/null 2>&1; sudo /usr/local/bin/drlink show managed-hosts >/dev/null'
+  restore_verify_function="$(declare -f e2e_verify_restored_state)"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo bash -s' <<EOF
+$restore_verify_function
+e2e_verify_restored_state matrix-restore-marker ""
+EOF
   post_restore_rc=$?
   set -uo pipefail
   note "FLEET_RESTORE_RC=$restore_rc"
   note "FLEET_POST_RESTORE_RC=$post_restore_rc"
+  # The same Server still has its keys, ports and history. Another machine is another test, and this run has none.
+  note "FLEET_RESTORE_ON_A_NEW_SERVER=NOT_RUN"
   if [[ "$backup_rc" -eq 0 && "$mutate_rc" -eq 0 && "$restore_rc" -eq 0 && "$post_restore_rc" -eq 0 ]]; then
-    note "FLEET_BACKUP_RESTORE=PASS"
+    note "FLEET_BACKUP_RESTORE=PASS scope=same-server"
   else
     note "FLEET_BACKUP_RESTORE=FAIL"
     FAILED=$((FAILED + 1))

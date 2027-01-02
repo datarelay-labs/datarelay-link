@@ -22,7 +22,7 @@ EXCLUDED = {
     "X-008", "X-009", "X-010",
 }
 MIXED = {
-    "U-003", "U-009", "U-013", "A-004", "A-007", "A-009", "A-011",
+    "U-003", "U-009", "U-013", "A-001", "A-004", "A-007", "A-009", "A-011",
     "A-012", "A-016", "S-017", "S-024", "C-015", "P-023", "P-024",
 }
 ID_PATTERN = re.compile(r"^## ((?:U|O|A|S|C|P)-\d{3})\s+[—:-]\s+(.+)$", re.M)
@@ -38,16 +38,17 @@ INTRO = """# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (102 scenar
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
+> **2026-12-24 execution revision:** [Runbook](FULL_USER_E2E_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) govern new runs; 359 criterion groups retain all 102 original IDs. For all CLI features, complete the companion ledger as well. Keep actual AI/MCP acceptance separate.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** Use authorized native OS hosts and actual VMs only (owner decision 2026-12-12); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
+> **Test environment:** Use owner-registered native OS hosts, including existing owner-assigned KVM guests. Do not create VMs or use containers as test hosts; isolated local processes provide supporting evidence only. Use only existing hosts mapped from the dev-drlink SSH Config and private inventory.
 
 ## 1. Scope and complete original-ID traceability
 
 - **Canonical parent:** 116 scenarios (13 U, 15 O, 20 A, 20 S, 15 C, 24 P, 9 X).
 - **CLI-only:** 102 retained original IDs, including the direct CLI and Bundle workflows O-013/O-014 and mixed IDs with only the specifically excluded AI/MCP substeps removed.
 - **Excluded AI/MCP-only:** U-007, U-011, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
-- **Mixed IDs, non-AI parts mandatory:** U-009, U-013, A-004, A-007, A-009, A-011, A-012, A-016, S-017, S-024, C-015, P-023, P-024.
+- **Mixed IDs, non-AI parts mandatory:** <MIXED_IDS>.
 - The existing `tools/cli_only_e2e_inventory.py` is the authoritative 116-ID ledger initializer. Every scenario heading and applicable requirement from the parent is retained below, not only linked indirectly. The precise excluded substeps are described at the affected headings; no other steps may be excused for being in a mixed ID.
 - Direct CLI, help/`?`, menu, REPL, Tab and wizard UX, installers/upgrade/uninstall, configuration bundle, Remote/Internet Access, real SSH/SCP/HTTP/HTTPS/TCP, proxy application traffic, host lifecycles, policy ALLOW/DENY, failure/recovery, all available-host concurrency and real performance remain in scope.
 - Each direct-user PASS needs **actual public** drlink command, observed effects, truthful exit codes and full evidence. CLI-only evidence never grants full 116-scenario User E2E PASS or a v2.4.0 release gate. Full User E2E still requires genuine AI/MCP tests, full release gates and two complete same-HEAD passes.
@@ -75,6 +76,7 @@ INTRO = """# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (102 scenar
 - **Reuse the existing test estate:** A busy or previously tested host is not missing. Finish its current scenario, clean/reset its disposable product state, reinstall the required native role where needed, then reuse it. Queue conflicting operations; do not ask for another host or create a substitute merely to avoid cleanup. Exhaust mapped compatible alternatives and cleanup/reuse before declaring a concrete host capability unavailable.
 - **Standing destructive test-host authorization:** No separate sandbox, pre-test backup, snapshot, rollback plan, restoration of old disposable test settings/data, or repeated owner approval for designated test machines. Delete stale test data and create the next scenario's required state. Preserve the management path, unrelated/other-actor state and immutable evidence. Backup/restore, rollback, identity-preservation and security assertions remain when they are the product behavior being tested. Actual current platform/tool denials remain binding for the denied effect.
 - **Finish-first execution (owner 2026-12-06):** For each started original ID, complete all applicable criterion groups, negative/recovery steps, native variants and repeats before releasing its resources. Record interim progress as IN_PROGRESS. Do not close as PARTIAL because runnable work was deferred or only an easy substep was tested. A terminal PARTIAL requires actual PASS evidence for completed groups and concrete BLOCKED_* evidence for every remaining affected group; a product assertion failure stays FAIL. If no criterion ran successfully, report its actual blocker, not PARTIAL. Unknown numeric SLO follows the existing separate numeric qualification disposition. Do not re-run a denied effect via another route.
+- **Suspension (2026-12-24):** when a required platform is not available, clean the leased hosts and run `cli_only_e2e_inventory.py suspend` with the next user goal. The scenario stays IN_PROGRESS and its hosts are free. The [runbook](FULL_USER_E2E_RUNBOOK.md) shows the commands.
 - Use `python3 tools/e2e_scenario_lifecycle.py begin --run-root <RUN_ID> --scenario-id <ID> --targets <semicolon-separated canonical aliases> --namespace <unique-name>` before actual actions. Reserve the shared Server plus actual Agent/target resources; independent namespaced lanes may overlap on distinct guests, while shared Server/global policy/restore/outage/load cases reserve an exclusive window. Keep required race/parallel/Soak actors inside their scenario. The short controller-local coordinator tracks conflicting resources across cooperating RUN_IDs, not external actors or real execution. RESOURCE_BUSY is a queue condition; use available to select free candidates and resume the same namespace without extra approval. Check existing owner scopes and preserve frozen evidence.
 - Record each criterion result using the existing `record-criterion` action. Complete all runnable groups; for a genuine dependency failure, record its actual attempted operation/evidence and affected groups. Close the parent after all runnable groups are dispositioned; use the existing action receipt when it contains cleanup, or pass `--cleanup-evidence <relative receipt>` when separate evidence is useful. For cleanup, stop owned processes/traffic/helpers, remove temporary owned publications/objects/files, clear disposable settings/policy/ports/proxy and build the next scenario baseline; preserve/restore old state only when a product assertion, management path or another active lane requires it, and confirm the required post-scenario state with relevant public readback/traffic; preserve deliberate shared fixtures and management infrastructure. Record no-owned-resources with evidence when applicable. A failed cleanup quarantines affected resources; recover with verified receipt using `tools/e2e_scenario_lifecycle.py recover`. Continue other independent lanes, not a blanket global stop. Resume unfinished leases via `status` rather than starting unrelated work on the same resources.
 - Record per action `RUN_ID`, scenario/substep/repeat, actual host and role, Source/Installed HEAD, public exact command, stdout/stderr (redacted), exit code, UTC start/end, observed service/traffic effect, SHA256 of receiver payload if applicable, and run-owned cleanup result.
@@ -132,6 +134,8 @@ def patch_section(sid: str, text: str) -> str:
         text = text.replace("For each of Remote Access, Internet Access and AI Access", "For Remote Access and Internet Access")
         text = text.replace("Remote Access, Internet Access and AI Access", "Remote Access and Internet Access")
         text = text.replace("Remote Access, Internet Access, and AI Access", "Remote Access and Internet Access")
+    elif sid == "A-001":
+        text = text.replace(", and that an AI Access Rule whose destination is the group reaches exactly its current members", "")
     elif sid == "U-013":
         text = re.sub(r"(?m)^- AI Identity authentication vs AI Access authorization ambiguity;\n", "", text)
         text = text.replace("AI_TERM=", "PUBLIC_TERM=")
@@ -265,7 +269,8 @@ def render() -> str:
         raise AssertionError(f"expected 102 CLI-only scenarios, got {len(kept)}")
     if not MIXED.issubset(kept):
         raise AssertionError("mixed scenario omitted")
-    all_content = INTRO + original_shared_execution_contract(source) + "\n".join(blocks) + "\n" + platform_and_command_matrix(source) + OUTRO
+    intro = INTRO.replace("<MIXED_IDS>", ", ".join(sorted(MIXED)))
+    all_content = intro + original_shared_execution_contract(source) + "\n".join(blocks) + "\n" + platform_and_command_matrix(source) + OUTRO
     signature = hashlib.sha256(source.encode()).hexdigest()
     all_content = all_content.replace(
         "> **Generation:** ", f"> **Canonical Full User E2E SHA256:** `{signature}`\n> **Generation:** ", 1

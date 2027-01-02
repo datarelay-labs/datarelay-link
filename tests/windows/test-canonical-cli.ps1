@@ -1,4 +1,4 @@
-# test-canonical-cli.ps1 — Windows resource-first drlink grammar + update modes.
+﻿# test-canonical-cli.ps1 — Windows resource-first drlink grammar + update modes.
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 $clientPath = Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1'
@@ -42,6 +42,16 @@ try {
     Assert-FrpTrue ($help -match 'system restart') 'help advertises system restart'
     Assert-FrpTrue ($help -match 'system autostart') 'help advertises system autostart'
     Assert-FrpTrue ($help -match 'system update product') 'help advertises system update product'
+    foreach ($topic in @('show','set','unset','test')) {
+        $topicHelp = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath help $topic 2>&1 | Out-String
+        Assert-FrpEqual 0 $LASTEXITCODE ("help $topic is recognized")
+        Assert-FrpTrue ($topicHelp -notmatch 'unknown help topic') ("help $topic has context help")
+    }
+    foreach ($missing in @(@('show'),@('set'),@('unset'),@('test'),@('set','remote-service'),@('unset','remote-service'))) {
+        $missingOut = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath @missing 2>&1 | Out-String
+        Assert-FrpEqual 2 $LASTEXITCODE ('missing operands are rejected: ' + ($missing -join ' '))
+        Assert-FrpTrue ($missingOut -match 'ERROR:|Usage:') ('missing operands show usage: ' + ($missing -join ' '))
+    }
     Assert-FrpTrue ($help -match 'system update engine') 'help advertises system update engine'
     Assert-FrpTrue ($help -notmatch '(?m)^  system update check-engine\s*$') 'Agent help hides Server-only upstream check'
     $upstream = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath system update check-engine 2>&1 | Out-String
@@ -110,14 +120,14 @@ try {
     Assert-FrpTrue ($projCheck -match 'Data Relay Link project') 'WINDOWS_UPDATE_PROJECT_CHECK_SEMANTICS shows project'
     Assert-FrpTrue ($projCheck -match 'verified immutable repository package') 'WINDOWS_UPDATE_PROJECT_CHECK_SEMANTICS source path'
     Assert-FrpTrue ($projCheck -notmatch 'Would download:') 'WINDOWS_UPDATE_PROJECT_CHECK_SEMANTICS omits engine download'
-    Assert-FrpTrue ($projCheck -notmatch 'FRP engine') 'WINDOWS_UPDATE_PROJECT_CHECK_SEMANTICS omits engine section'
+    Assert-FrpTrue ($projCheck -notmatch 'Relay Engine \(FRP\)') 'WINDOWS_UPDATE_PROJECT_CHECK_SEMANTICS omits engine section'
 
     # WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS — engine -Check is engine-only
     $engCheck = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath system update engine -Check 2>&1 | Out-String
     Assert-FrpTrue ($LASTEXITCODE -eq 0) 'WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS exit 0'
     Assert-FrpTrue ($engCheck -match 'Would download:') 'WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS Would download'
     Assert-FrpTrue ($engCheck -match 'Expected SHA256:') 'WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS sha256'
-    Assert-FrpTrue ($engCheck -match 'FRP engine') 'WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS engine header'
+    Assert-FrpTrue ($engCheck -match 'Relay Engine \(FRP\)') 'WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS engine header'
     Assert-FrpTrue ($engCheck -notmatch 'Data Relay Link project') 'WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS omits project section'
     Assert-FrpTrue ($engCheck -notmatch 're-run the Windows client installer') 'WINDOWS_UPDATE_ENGINE_CHECK_SEMANTICS omits installer path'
 

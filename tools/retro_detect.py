@@ -6,12 +6,12 @@ For every registered defect the harness checks out the commit just before its fi
 and runs them on the pre-fix tree and the current candidate tree.
 
 A defect is DETECTED only when ALL of these hold:
-  * the verifier PASSES on the fix tree;
-  * on the pre-fix tree it FAILS by violating the expected invariant: an assertion failure
-    (unittest FAIL / AssertionError), or any failure whose output matches the entry's
-    `expect` regex. A timeout, an import or syntax error, a missing file or an unrelated
-    crash is never credited as detection (status VERIFIER_UNUSABLE);
-  * when the entry has an `expect` regex, the pre-fix output matches it.
+  * the verifier PASSES on the current candidate tree;
+  * on the pre-fix tree it FAILS as the entry's `expect` says. "FAIL: Class.test|FAIL: Class.test"
+    names the unittest cases that must all fail by an assertion. The other selected cases check what
+    worked before the fix too, and may pass. Any other `expect` is a regex for the output; a missing
+    import, syntax, file or command in that output is never credited (status VERIFIER_UNUSABLE).
+    A timeout is never credited either.
 
 Statuses: DETECTED, NOT_DETECTED (passes on the defective tree), VERIFIER_UNUSABLE,
 NOT_RUN (no executable verifier), WAIVED (entry carries a written `waiver` reason).
@@ -50,8 +50,6 @@ UNUSABLE_MARKERS = re.compile(
     r"(ModuleNotFoundError|ImportError|SyntaxError|IndentationError|No such file or directory|"
     r"can't open file|command not found|Permission denied)")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-# unittest FAIL/AssertionError, and the PowerShell harness form "<name> (expected='x' actual='y')".
-ASSERTION_MARKERS = re.compile(r"(^FAIL: |AssertionError|\(expected=.*actual=.*\))", re.M)
 GENERIC_EXPECTATIONS = {"AssertionError", "FAIL:", "AssertionError|FAIL:"}
 
 
@@ -72,9 +70,10 @@ def fix_tests(fix: str) -> list[str]:
 
 
 def run_tests(tree: Path, tests: list[str], timeout: int, selectors: dict[str, list[str]] | None = None) -> dict:
-    """Run the verifier files in order; stop at the first failure and keep its output."""
+    """Run every verifier file; the result holds the output of all that failed."""
     env = {k: v for k, v in os.environ.items() if k not in CLEAN_ENV_DROP}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    failed: dict = {}
     for t in tests:
         if t.endswith(".sh"):
             cmd = ["bash", t]
@@ -87,10 +86,13 @@ def run_tests(tree: Path, tests: list[str], timeout: int, selectors: dict[str, l
         except subprocess.TimeoutExpired:
             return {"ok": False, "kind": "TIMEOUT", "test": t, "output": "timeout %ss" % timeout}
         if p.returncode != 0:
-            return {"ok": False, "kind": "FAILED", "test": t,
-                    "output": failure_output(p.stderr, p.stdout),
-                    "returncode": p.returncode}
-    return {"ok": True, "kind": "PASS", "output": ""}
+            output = failure_output(p.stderr, p.stdout)
+            if failed:
+                failed["test"] += " " + t
+                failed["output"] += "\n" + output
+            else:
+                failed = {"ok": False, "kind": "FAILED", "test": t, "output": output, "returncode": p.returncode}
+    return failed or {"ok": True, "kind": "PASS", "output": ""}
 
 
 def failure_output(stderr: str | None, stdout: str | None) -> str:
@@ -98,11 +100,45 @@ def failure_output(stderr: str | None, stdout: str | None) -> str:
     return ANSI.sub("", (stderr or "") + (stdout or ""))
 
 
+def expected_failures(expect: str | None) -> list[str]:
+    """The unittest names of an ``expect`` of the form "FAIL: Class.test|FAIL: Class.test"; else none."""
+    parts = [part.partition("FAIL: ") for part in (expect or "").split("|")]
+    names = [name for before, marker, name in parts if not before and marker and re.fullmatch(r"\w+\.\w+", name)]
+    return names if len(names) == len(parts) else []
+
+
+def failure_blocks(output: str, name: str) -> list[str]:
+    """What unittest printed for each FAIL of Class.test: its header names the class, with or without the test."""
+    cls, test = name.split(".")
+    header = r"^FAIL: %s \((?:[\w-]+\.)*%s(?:\.%s)?\)[^\n]*$" % (re.escape(test), re.escape(cls), re.escape(test))
+    blocks = []
+    for found in re.finditer(header, output, re.M):
+        rest = output[found.end():]
+        end = re.search(r"^(?:={70}|Ran \d+ tests? in )", rest, re.M)
+        text = rest[:end.start()] if end else rest
+        # The reason only: the lines of the test itself may well name a missing file.
+        blocks.append("\n".join(line for line in text.splitlines() if re.match(r"\w*(?:Error|Exception)\b", line)
+                                or not line.startswith((" ", "Traceback", "-"))))
+    return blocks
+
+
 def classify_failure(result: dict, expect: str | None) -> str:
     """INVARIANT when the output shows the expected invariant violated, else why it is not credited."""
     if result["kind"] == "TIMEOUT":
         return "TIMEOUT"
     out = result["output"]
+    names = expected_failures(expect)
+    if names:
+        # unittest says FAIL only for an assertion, ERROR for all else. Each named test must fail, and it is known by
+        # its class as well: another class can have a test of the same name.
+        blocks = [failure_blocks(out, name) for name in names]
+        if not all(blocks):
+            return "UNEXPECTED_FAILURE"
+        # An assertion about a program that could not even start proves nothing about the defect.
+        broken = any(UNUSABLE_MARKERS.search(block) for found in blocks for block in found)
+        return "VERIFIER_UNUSABLE" if broken else "INVARIANT"
+    if UNUSABLE_MARKERS.search(out):
+        return "VERIFIER_UNUSABLE"
     if not expect:
         return "UNEXPECTED_FAILURE"
     return "INVARIANT" if re.search(expect, out, re.M) else "UNEXPECTED_FAILURE"
@@ -123,6 +159,10 @@ def with_tree(commit: str, verifier_ref: str, overlay: list[str], tests: list[st
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data.stdout)
             dest.chmod(0o755)
+        # What the verifiers import from tests/ may be newer than `commit`; a file of `commit` stays.
+        shared = subprocess.run(["git", "archive", verifier_ref, "tests"], cwd=ROOT, capture_output=True, check=True)
+        subprocess.run(["tar", "-x", "--skip-old-files", "--exclude=tests/test*", "-C", str(tree)],
+                       input=shared.stdout, check=True)
         return run_tests(tree, tests, timeout, selectors)
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, capture_output=True)
@@ -162,7 +202,6 @@ def evaluate(d: dict, verifier_ref: str, timeout: int) -> dict:
     if not tests:
         res.update(status="NOT_RUN", reason="no executable verifier registered")
         return res
-    # The verifier is the test as the fix commit shipped it, run on the code before and after the fix.
     # Current HEAD is both the default verifier source and the candidate under
     # audit. Historical refs are useful only for explicit diagnostic experiments.
     vref = verifier_ref or d.get("verifier_ref") or "HEAD"
@@ -219,6 +258,8 @@ def verify_manifest(defects: list[dict]) -> list[str]:
             elif d.get("expect") in GENERIC_EXPECTATIONS:
                 problems.append(f"{i}: generic assertion marker cannot prove invariant-specific detection")
             else:
+                if "FAIL: test_" in d["expect"]:
+                    problems.append(f"{i}: expected failures are written as FAIL: Class.test")
                 try:
                     re.compile(d["expect"])
                 except re.error as exc:
@@ -246,6 +287,10 @@ def verify_manifest(defects: list[dict]) -> list[str]:
                                     problems.append(f"{i}: selected verifier {path}::{name} missing at HEAD")
                         except (OSError, SyntaxError) as exc:
                             problems.append(f"{i}: cannot inspect selector path {path}: {exc}")
+                chosen = {name for names in selectors.values() if isinstance(names, list) for name in names}
+                for name in expected_failures(d.get("expect")):
+                    if name not in chosen:
+                        problems.append(f"{i}: expected failure {name} is not a selected verifier")
         if d.get("expect"):
             try:
                 re.compile(d["expect"])
@@ -258,7 +303,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id", action="append")
     ap.add_argument("--verifier-ref", default=None,
-                    help="take verifier files from this ref instead of each fix commit (e.g. HEAD)")
+                    help="take verifier files from this ref instead of the entry's ref or HEAD")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--allow-incomplete", action="store_true")
@@ -273,6 +318,9 @@ def main(argv=None) -> int:
             print("retro-detect: manifest %s (%d entries)" % ("FAIL" if problems else "OK", len(defects)), file=sys.stderr)
             return 1 if problems else 0
         if a.id:
+            unknown = sorted(set(a.id) - {d["id"] for d in defects})
+            if unknown:
+                raise ValueError("not in the manifest: %s" % ", ".join(unknown))
             defects = [d for d in defects if d["id"] in a.id]
         results = []
         for d in defects:

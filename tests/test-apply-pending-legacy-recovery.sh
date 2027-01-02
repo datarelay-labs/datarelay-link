@@ -155,7 +155,7 @@ def body(text, name):
     end = re.search(r'^[})]$', text[m.end():], re.M)
     return text[m.end(): m.end() + end.start()]
 
-apply_body = body(tool, 'frp_apply_candidate_locked')
+apply_body = body(tool, 'frp_client_recover_apply_locked')
 assert apply_body.index('frp_pending_recover_legacy') < apply_body.index('frp_pending_resume'), 'apply order'
 upgrade_body = body(common, 'frp_client_apply_upgrade')
 call = upgrade_body.index('frp_pending_recover_legacy')

@@ -109,14 +109,14 @@ def main(argv=None):
     ca_path = remap(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt')
     ca_fp = create.fingerprint_from_cert(ca_path)
     if not allocator_url.lower().startswith('https://') or not installer or not ca_fp:
-        raise SystemExit('ERROR: secure allocator URL, installer URL, and CA fingerprint are required')
+        raise SystemExit('ERROR: secure enrollment URL, installer URL, and CA fingerprint are required')
     authority = create.validate_zero_touch_prerequisites(cfg, 'linux', installer, ca_fp)
     server_cfg = create.remapped_server_cfg(cfg)
     enrollments = Path(server_cfg['enrollments_dir'])
     bootstrap = Path(server_cfg['bootstrap_dir'])
     allocator = create.load_allocator()
     if allocator is None:
-        raise SystemExit('ERROR: allocator module is missing')
+        raise SystemExit('ERROR: enrollment module is missing')
 
     rows = []
     if args.count is not None:
@@ -183,7 +183,7 @@ def main(argv=None):
 
     issued = []
     try:
-        for index, (ticket, enroll_record, ticket_record) in enumerate(issued_pairs):
+        for index, (_enroll_record, ticket_record) in enumerate(issued_pairs):
             label, note, services = validated[index]
             ticket_id = str(ticket_record.get('id') or '')
             locator = str(ticket_record.get('_entry_locator') or '')
@@ -230,8 +230,7 @@ def main(argv=None):
             if str(rec.get('batch_id') or '') != str(batch_id):
                 continue
             enroll_id = str(rec.get('enrollment_id') or rec.get('id') or '')
-            handle_hash = str(rec.get('short_handle_hash') or '')
-            index_path = allocator.short_handle_index_path(bootstrap, handle_hash[:16])
+            index_path = allocator.ELC.routing_index_for_record(bootstrap, rec)
             try:
                 path.unlink()
             except OSError as unlink_exc:
