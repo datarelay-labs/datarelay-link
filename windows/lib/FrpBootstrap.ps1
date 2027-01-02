@@ -781,7 +781,9 @@ function Show-FrpSetupComplete {
     param([switch]$SkipStart)
     $contact = 'Registered'
     if (-not $SkipStart) {
-        # The worker has just been started; its first contact takes a few seconds.
+        # The worker has just been started; its first contact takes a few seconds and needs the client
+        # lock of this installation, which has written everything by now.
+        Close-FrpClientLockHandle
         $until = [DateTime]::UtcNow.AddSeconds(45)
         do {
             $receipt = Get-FrpWorkerReceipt

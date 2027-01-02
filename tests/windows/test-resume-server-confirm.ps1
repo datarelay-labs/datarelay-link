@@ -191,6 +191,26 @@ try {
     }
     Write-FrpTestPass 'CACHED_ENROLLMENT_IS_CONFIRMED'
 
+    # 7. The last screen waits for the background worker, which completes its first synchronisation only under the client lock.
+    New-FrpUnfinishedInstall
+    Save-FrpEnrolledIncomplete -Services $rdp
+    function Get-FrpWorkerReceipt {
+        $done = $false
+        try {
+            [System.IO.File]::Open((Get-FrpClientLockPath), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None).Dispose()
+            $done = $true
+        } catch { }
+        # A worker that is refused is refused for the whole wait; the test does not sit through it.
+        if (-not $done) { throw 'the worker was refused the client lock' }
+        return [pscustomobject]@{ Valid = $true; Lifecycle = 'SYNC_OK'; Ai = 'NOT_TESTED'; Text = '' }
+    }
+    Assert-FrpTrue (Enter-FrpClientLock) 'the installer holds the lock'
+    try { $text = (@(& { Show-FrpSetupComplete } 6>&1) -join "`n") } finally { Exit-FrpClientLock }
+    Assert-FrpHas $text "`nServer : Connected`n" 'a connected Host is shown as connected'
+    Assert-FrpTrue (Enter-FrpClientLock) 'the lock is free again'
+    Exit-FrpClientLock
+    Write-FrpTestPass 'LAST_SCREEN_LETS_THE_WORKER_FINISH'
+
     Write-FrpTestPass 'test-resume-server-confirm'
 } finally {
     Remove-Item Env:FRP_WINDOWS_HOOK_CRASH_AFTER_ENROLL, Env:DRLINK_CUSTOMER_PROXY -ErrorAction SilentlyContinue

@@ -126,7 +126,9 @@ class LifecycleCliUx(unittest.TestCase):
             self.assertNotIn("drlink status", text)
             self.assertIn("drlink show status", text)
         self.assertNotIn("drlink show info", windows_bootstrap)
-        self.assertIn("drlink system info", windows_bootstrap)
+        # The end of an enrollment shows the addresses itself and names the commands that stop and remove the Agent.
+        for command in ("drlink system pause", "drlink system resume", "drlink system uninstall"):
+            self.assertIn(command, windows_bootstrap)
         self.assertNotIn("sudo drlink show info", doctor)
         self.assertIn("sudo drlink system info", doctor)
         self.assertNotIn("Usage: drlink update", client_backend)
