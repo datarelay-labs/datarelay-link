@@ -53,8 +53,9 @@ def hux_ra_001(env: ScenarioEnv) -> None:
     h = env.ensure_server()
     _seed_objects(h.server_plane)
     # Drive the real Wizard (ScriptedIO answers) rather than a one-shot CLI create: the first
-    # Rule also asks the Policy Mode, then Source, Destination, Service, Enabled and Review (1 = Apply).
-    scripted = ScriptedIO(["whitelist", "office-admin", "lab-host", "ssh", "", "1"])
+    # Rule also asks the Policy Mode, then Source, Destination, Service, Enabled, how long the Rule is
+    # valid and Review (1 = Apply).
+    scripted = ScriptedIO(["whitelist", "office-admin", "lab-host", "ssh", "", "24 hours", "1"])
     set_wizard_io(scripted)
     try:
         rc = run_access_rule_wizard(h.server_plane, "remote-access", "office-ssh")
@@ -66,6 +67,8 @@ def hux_ra_001(env: ScenarioEnv) -> None:
     row = h.server_plane._get_rule("remote", "office-ssh")
     expect_true(row is not None, "Rule missing after the Wizard applied", evidence=transcript)
     expect_true(row["enabled"] == 1, "Wizard stored a different Enabled value than reviewed", evidence=transcript)
+    expect_true(bool(row["expires_at"]), "Wizard did not store the end that was chosen", evidence=transcript)
+    expect_contains(transcript, "Expires     : expires 20", "Review did not show when the Rule ends")
     expect_contains(transcript, "Source      : office-admin", "Review did not show the chosen Source")
     expect_contains(transcript, "Destination : lab-host", "Review did not show the chosen Destination")
 
