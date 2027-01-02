@@ -1136,8 +1136,9 @@ def execution_policy_message(conn: sqlite3.Connection, client_id: str) -> Option
     decision=execution_policy(conn,client_id)
     if managed is None or decision is None or managed["enrollment"]!=decision["enrollment"]:return None
     known=managed.get("policy") or {}
-    settled=("applied",) if decision["policy"] else ("withdrawn",)
-    if (known.get("serial"),known.get("id"))==(decision["serial"],decision["id"]) and known.get("state") in settled:
+    settled=(known.get("state")=="applied" and managed.get("generation")==decision["id"] if decision["policy"]
+             else known.get("state")=="withdrawn")
+    if (known.get("serial"),known.get("id"))==(decision["serial"],decision["id"]) and settled:
         return None
     return {"version":1,"host":client_id,"enrollment":decision["enrollment"],"serial":decision["serial"],
             "id":decision["id"],"policy":decision["policy"]}
@@ -1152,6 +1153,8 @@ def execution_policy_refusal(conn: sqlite3.Connection, client_id: str, generatio
     """
     managed=agent_execution_details(conn,client_id).get("managed")
     decision=execution_policy(conn,client_id)
+    if managed is not None and managed.get("blocked"):
+        return "AI execution is blocked on this host by its own administrator"
     if decision is None:
         known=(managed or {}).get("policy") or {}
         return ("This Server has no record of the approval on this host. Approve it again"

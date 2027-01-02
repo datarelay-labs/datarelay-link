@@ -285,6 +285,19 @@ class OnlyTheServerApproves(Base):
             with self.subTest(change=change), self.assertRaisesRegex(ControlPlaneError, reason):
                 self.decide(self.one, policy)
 
+    def test_an_account_that_changed_after_the_review_is_not_approved(self):
+        self.one.heartbeat()
+        managed = readiness.host_execution(self.plane, self.client(self.one))["managed"]
+        reviewed = accounts.checked_policy(self.policy(self.one, "alice"), managed, windows=False)
+        self.one.user("alice", 1777)
+        self.one.heartbeat()
+        with self.assertRaisesRegex(ControlPlaneError, "changed since the Review"):
+            self.decide(self.one, reviewed)
+        self.assertIsNone(execution_policy(self.plane.conn, A))
+
+    def test_a_home_with_a_slash_at_the_end(self):
+        self.assertEqual(accounts._home({"home": "//srv/app/"}), {"administrative": False, "roots": ["/srv/app"], "cwd": "/srv/app"})
+
     def test_a_decision_about_a_state_that_is_gone_is_refused(self):
         self.one.heartbeat()
         seen = execution_policy(self.plane.conn, A)
@@ -460,6 +473,140 @@ class TheHostCanStopIt(Base):
         self.assertEqual((self.one.profile(), self.state(self.one)), (None, "withdrawn"))
 
 
+class WhenSomethingFailsOnTheHost(Base):
+    def block(self, host, blocked=True):
+        with host.here():
+            return runtime.set_execution_block(blocked, host.root)
+
+    def usable(self, host):
+        with host.here():
+            return runtime.load_approved_agent_execution(host.root)
+
+    def approved(self, host):
+        host.heartbeat()
+        self.approve(host)
+        host.heartbeat()
+        self.assertIsNotNone(self.usable(host))
+
+    def test_a_stop_counts_although_the_stored_approval_cannot_be_removed_yet(self):
+        """An update holds the state of the Agent longer than a stop can wait for it."""
+        self.approved(self.one)
+        with mock.patch.object(runtime, "persist_approved_agent_execution", side_effect=TimeoutError("locked")):
+            self.block(self.one)
+        self.assertIsNotNone(self.one.profile())        # still stored
+        self.assertIsNone(self.usable(self.one))        # and of no use, before any heartbeat
+        with self.one.here():
+            mgmt_report = runtime.agent_execution_report(self.one.root)
+        self.assertEqual((mgmt_report["state"], mgmt_report["managed"]["generation"], mgmt_report["managed"]["blocked"]), ("withdrawn", None, True))
+        with mock.patch.object(runtime, "persist_approved_agent_execution", side_effect=TimeoutError("locked")):
+            lifecycle_error = self.one.heartbeat()
+        self.assertIsNotNone(lifecycle_error)
+        self.assertIn("blocked on this host", self.refusal(self.one))
+        # Asking for the stop once more completes it, and its end does not bring the old approval back.
+        with self.one.here():
+            plane = SimpleNamespace(root=self.one.root)
+            record = runtime.load_agent_execution_record(self.one.root)
+            wizard._agent_execution(plane, wizard.ScriptedIO([]), "withdraw", record, record["profile"], {})
+        self.assertIsNone(self.one.profile())
+        self.block(self.one, False)
+        self.assertIsNone(self.one.profile())
+
+    def test_a_stop_needs_neither_a_readable_record_nor_the_identity_of_the_host(self):
+        for damage in (lambda root: (root / "client-execution-policy.json").write_text("{"),
+                       lambda root: (root / "client-identity.key").unlink()):
+            with self.subTest():
+                self.setUp()
+                self.approved(self.one)
+                damage(Path(self.one.root, "etc/frp"))
+                self.block(self.one)
+                self.assertIsNone(self.one.profile())
+                with self.one.here():
+                    self.assertTrue(runtime.execution_blocked(self.one.root))
+
+    def test_a_damaged_record_refuses_commands(self):
+        self.approved(self.one)
+        Path(self.one.root, "etc/frp/client-execution-policy.json").write_text("{")
+        self.assertIsNone(self.usable(self.one))
+
+    def test_an_interrupted_decision_is_not_a_stop_of_this_host(self):
+        self.one.heartbeat()
+        with self.one.here():
+            runtime.persist_approved_agent_execution(self.one.root, full.approve_execution_profile(
+                "alice", self.policy(self.one, "alice")["accounts"]), expected_generation=None)
+        self.one.heartbeat()
+        self.decide(self.one, None)
+        real, calls = runtime._store_execution_receipt, []
+
+        def full_disk(root, receipt):
+            calls.append(receipt)
+            if len(calls) > 1:
+                raise OSError(28, "No space left on device")
+            return real(root, receipt)
+        with mock.patch.object(runtime, "_store_execution_receipt", full_disk):
+            self.one.heartbeat()
+        self.assertFalse(self.one.receipt()["blocked"])
+        self.one.heartbeat()
+        self.approve(self.one)
+        self.one.heartbeat()
+        self.assertEqual(self.state(self.one), "approved")
+
+    def test_a_lost_approval_is_sent_again(self):
+        self.approved(self.one)
+        data = json.loads(self.one.state.read_text())
+        del data["execution_identity"]
+        self.one.state.write_text(json.dumps(data))
+        self.one.heartbeat()
+        self.one.heartbeat()
+        self.assertIsNotNone(self.one.profile())
+        self.assertEqual(self.state(self.one), "approved")
+
+    def test_a_home_that_cannot_be_read_never_stops_the_heartbeat(self):
+        self.approved(self.one)
+        with mock.patch.object(runtime, "reportable_accounts", side_effect=OSError(116, "Stale file handle")):
+            self.one.heartbeat()
+        self.assertEqual(self.state(self.one), "approved")
+
+        def identity(name, *, earlier=False):
+            if name == "bob":
+                raise PermissionError(13, "Permission denied")
+            return dict(self.one.users[name])
+        with self.one.here(), mock.patch.object(full, "_local_account_identity", identity):
+            self.assertEqual([item["name"] for item in runtime.reportable_accounts()], ["root", "alice"])
+
+    def test_a_heartbeat_does_not_wait_for_a_home_on_another_machine(self):
+        import threading
+        import time
+        home, answer = self.one.users["bob"]["home"], threading.Event()
+        self.addCleanup(answer.set)
+
+        def identity(name, *, earlier=False):
+            if name == "bob":
+                answer.wait(30)
+            return dict(self.one.users[name])
+
+        def names():
+            return [item["name"] for item in runtime.reportable_accounts()]
+        with self.one.here(), mock.patch.object(full, "_local_account_identity", identity), \
+                mock.patch.object(runtime, "_remote_mounts", lambda: {"/": False, home: True}), \
+                mock.patch.dict(runtime._remote_homes, {"thread": None, "due": 0.0, "known": {}}):
+            started = time.monotonic()
+            self.assertEqual(names(), ["root", "alice"])
+            self.assertEqual(names(), ["root", "alice"])
+            self.assertLess(time.monotonic() - started, 5)
+            answer.set()
+            runtime._remote_homes["thread"].join(5)
+            self.assertEqual(names(), ["root", "alice", "bob"])
+
+    def test_an_open_decision_is_reported_once_and_not_with_every_heartbeat(self):
+        self.approved(self.one)
+        self.block(self.one)
+        self.one.heartbeat()
+        with mock.patch.object(lifecycle, "heartbeat_once", wraps=lifecycle.heartbeat_once) as beats, \
+                self.assertNoLogs("drlink_agent_lifecycle", "WARNING"):
+            self.assertIsNotNone(self.one.heartbeat())
+        self.assertEqual(beats.call_count, 1)
+
+
 class HostsFromBefore(Base):
     """An approval or a withdrawal that was made on a host by an earlier release."""
 
@@ -509,6 +656,29 @@ class HostsFromBefore(Base):
 
 
 class GoingBackToAnEarlierRelease(Base):
+    def test_an_approval_can_be_withdrawn_although_the_agent_went_back(self):
+        self.one.heartbeat()
+        self.approve(self.one)
+        self.one.heartbeat()
+        report = runtime.agent_execution_report
+
+        def earlier(root=None):
+            return {key: value for key, value in report(root).items() if key != "managed"}
+        with mock.patch.object(runtime, "agent_execution_report", earlier):
+            self.one.heartbeat()
+            self.assertIsNone(self.refusal(self.one))           # it enforces the approval it still has
+            shown = io.StringIO()
+            script = wizard.ScriptedIO(["Withdraw the approval", "y", "Done"])
+            script.out = SimpleNamespace(append=shown.write)
+            accounts.menu(self.plane, script, self.client(self.one))
+            self.assertIn("does not hear of it", shown.getvalue())
+            self.assertIn("withdrawn", self.refusal(self.one))
+            self.one.heartbeat()
+            self.assertIn("withdrawn", self.refusal(self.one))
+            self.assertEqual(self.state(self.one), "withdrawn")
+            with self.assertRaisesRegex(ControlPlaneError, "takes no decision"):
+                self.approve(self.one)
+
     def test_only_when_every_host_has_the_present_decision(self):
         """An earlier Server knows no decisions: it would accept the approval that a host still holds after a withdrawal."""
         import frp_server_config as config
@@ -531,7 +701,7 @@ class GoingBackToAnEarlierRelease(Base):
         self.assertIsNone(allowed(earlier))
         for policy in (self.policy(self.one, "alice"), None):
             self.decide(self.one, policy)
-            self.assertIn("has not reached one yet", allowed(earlier))
+            self.assertIn("is not carried out on one,", allowed(earlier))
             self.assertIsNone(allowed(this))
             self.one.heartbeat()
             self.assertIsNone(allowed(earlier))

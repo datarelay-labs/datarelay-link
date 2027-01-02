@@ -206,13 +206,16 @@ def follow_execution_policy(root: Optional[str] = None) -> bool:
     decision, _execution_decision = _execution_decision, None
     if decision is None:
         return False
-    from drlink_v24_runtime import apply_execution_policy
+    from drlink_v24_runtime import apply_execution_policy, local_execution_receipt
+    before = local_execution_receipt(root)
     log = logging.getLogger(__name__)
     try:
         receipt = apply_execution_policy(decision, root)
     except Exception as exc:
         _say("AI execution is not as the Server decided: %s" % exc)
         return False
+    if receipt == before:
+        return False            # refused or blocked as before; the Server repeats an open decision with each answer
     log.warning("AI execution: decision %d of the Server is %s%s", receipt["serial"], receipt["state"],
                 ": " + receipt["reason"] if receipt["reason"] else "")
     try:

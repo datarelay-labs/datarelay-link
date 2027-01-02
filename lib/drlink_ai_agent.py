@@ -1040,7 +1040,7 @@ class AgentLoop:
         # after it: a slow one must not hold up a setup change, another operation or a stop.
         with self._setup_lock,ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
             _,state,machine=runtime._read_protected_execution_state(self.agent_root)
-            profile=runtime._approved_profile_from_state(state,machine)
+            profile=runtime.usable_execution_profile(state,machine,self.agent_root)
             if profile is None or grant.get('client')!=machine:
                 raise ControlPlaneError('Execution target or approval changed')
             public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(self.agent_root))
@@ -1060,7 +1060,7 @@ class AgentLoop:
             deadline=_authority_deadline(job,grant,allowed,renewed=command)
             def approved():
                 _,current_state,current_machine=runtime._read_protected_execution_state(self.agent_root)
-                current_profile=runtime._approved_profile_from_state(current_state,current_machine)
+                current_profile=runtime.usable_execution_profile(current_state,current_machine,self.agent_root)
                 return (current_machine==machine and current_profile==profile
                         and full.approved_execution_account(current_profile,name)==account)
             supervisor=self._job_supervisor
@@ -1140,7 +1140,7 @@ class AgentLoop:
         path,_,_=runtime._read_protected_execution_state(self.agent_root)
         with self._setup_lock,ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
             _,state,machine=runtime._read_protected_execution_state(self.agent_root)
-            profile=runtime._approved_profile_from_state(state,machine)
+            profile=runtime.usable_execution_profile(state,machine,self.agent_root)
             public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(self.agent_root))
             name=grant['account']
             if (not profile or machine!=grant['client']

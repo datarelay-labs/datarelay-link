@@ -619,8 +619,10 @@ def _assert_execution_decisions_settled(root):
         finally:conn.close()
     except sqlite3.Error as exc:raise ConfigError("Unable to verify the decisions about AI execution") from exc
     if hosts:
-        raise ConfigError("The decision about AI execution has not reached %s yet, and the earlier release does not know it. "
-                          "Connect these hosts first, or retire them; no downgrade or rollback allowed" % ", ".join(hosts[:10]))
+        raise ConfigError("The present decision about AI execution is not carried out on %s, and the earlier release does not know it. "
+                          "Let each of these hosts connect first. One that was enrolled again, or whose Agent is of an earlier release, "
+                          "needs a new decision or has to be retired: sudo drlink set managed-host; no downgrade or rollback allowed"
+                          % ", ".join(hosts[:10]))
 
 
 def assert_server_execution_candidate_compatible(root,candidate,*,bundle=False):

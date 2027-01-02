@@ -2064,8 +2064,8 @@ def _local_execution_review(plane,io,action):
 
 def _agent_execution(plane,io,action,current,old,refused):
     """``system execution`` on a Managed Host: what the Server approved for it, and the stop that only this host can set."""
-    from drlink_v24_runtime import execution_policy_receipt,set_execution_block
-    receipt=execution_policy_receipt(plane.root)
+    from drlink_v24_runtime import local_execution_receipt,set_execution_block
+    receipt=local_execution_receipt(plane.root)
     _emit(io,"AI execution on this host \u2014 "+v24.role_label("agent"))
     _emit(io,"The accounts that AI commands may use here are approved on the DRLink Server: sudo drlink set managed-host")
     _emit(io,"An administrator of this host can stop AI commands at any time, and only here that can be lifted again.")
@@ -2075,6 +2075,8 @@ def _agent_execution(plane,io,action,current,old,refused):
     _emit(io,"Blocked on this host: "+("YES" if receipt["blocked"] else "no"))
     if receipt["state"]=="refused":
         _emit(io,"The last approval of the Server could not be carried out: "+receipt["reason"])
+    elif receipt["state"]=="unreadable":
+        _emit(io,"The record of the Server's decisions on this host cannot be read, so AI commands are refused until it is replaced.")
     elif old and not receipt["serial"]:
         _emit(io,"This approval was made on this host before the Server managed it. It goes on until the Server decides.")
     if action=="status":
@@ -2082,6 +2084,8 @@ def _agent_execution(plane,io,action,current,old,refused):
         return 0
     if receipt["blocked"]:
         if action=="withdraw":
+            if old or receipt["state"]=="unreadable":
+                set_execution_block(True,plane.root)     # complete a stop that was interrupted
             _emit(io,"AI commands are blocked on this host already. Lift it: sudo drlink system execution configure")
             return 0
         if not _ask_yes_no(io,"Lift the block? What the Server approved, now or later, applies here again",default=False):

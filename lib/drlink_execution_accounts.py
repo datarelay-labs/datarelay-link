@@ -67,6 +67,8 @@ def checked_policy(policy, managed, *, windows) -> dict:
             refuse("%s is no account that this host reported." % name)
         if known[name]["uid"] == 0 and spec["administrative"] is not True:
             refuse("%s is an administrator and needs an approval as one." % name)
+        if spec.get("identity", known[name]["identity"]) != known[name]["identity"]:
+            refuse("The account %s on the host has changed since the Review. Look at it again." % name)
         roots, cwd = sorted(set(spec["roots"])), spec["cwd"]
         if not roots or len(roots) > 128 or not all(_posix_directory(path) for path in roots + [cwd]):
             refuse("Directories have to be absolute paths, such as /srv/app.")
@@ -90,15 +92,15 @@ def decide(plane, client_id, policy, *, seen) -> dict:
             raise ControlPlaneError("The decision about this host was changed meanwhile. Look at it again. No changes were applied.")
         if str(client["trust_status"]) != "trusted" or found["state"] == "unsupported":
             raise ControlPlaneError("AI operations do not run on this host. No changes were applied.")
-        if managed is None:
+        if managed is None and not (policy is None and before):     # what was approved here can always be withdrawn here
             raise ControlPlaneError("The Agent of this host takes no decision from this Server yet. Update it there first: "
                                     "sudo drlink system update product. No changes were applied.")
         checked = None if policy is None else checked_policy(policy, managed, windows=_platform(plane, client) == "windows")
-        serial = max((before or {}).get("serial", 0), (managed.get("policy") or {}).get("serial", 0)) + 1
+        serial = max((before or {}).get("serial", 0), ((managed or {}).get("policy") or {}).get("serial", 0)) + 1
         now = utc_now_iso()
         plane.conn.execute(
             "INSERT OR REPLACE INTO ai_execution_policies(client_id,serial,policy_id,enrollment,policy_json,decided_by,decided_at) "
-            "VALUES (?,?,?,?,?,?,?)", (client_id, serial, secrets.token_hex(32), managed["enrollment"],
+            "VALUES (?,?,?,?,?,?,?)", (client_id, serial, secrets.token_hex(32), (managed or before)["enrollment"],
                                        json.dumps(checked, sort_keys=True) if checked else None, _actor(), now))
         # Grants carry this number: a job that runs under the earlier decision loses its lease.
         plane.conn.execute("UPDATE clients SET ai_execution_epoch=ai_execution_epoch+1 WHERE id=?", (client_id,))
@@ -191,7 +193,8 @@ def short_state(plane, client) -> str:
 
 
 def _home(item, administrative=False) -> dict:
-    return {"administrative": administrative, "roots": [item["home"]], "cwd": item["home"]}
+    home = "/" + posixpath.normpath(item["home"]).lstrip("/")
+    return {"administrative": administrative, "roots": [home], "cwd": home}
 
 
 def _advanced(io, accounts, before) -> dict:
@@ -271,7 +274,7 @@ def _approve_step(plane, io, client) -> None:
         if policy is None:
             policy = _windows_choice(io, before) if windows else _choose(
                 io, "Which account may AI commands use on %s?" % name, managed["accounts"], before)
-        checked_policy(policy, managed, windows=windows)
+        reviewed = checked_policy(policy, managed, windows=windows)
         lines = ["Host         : %s" % name] + _account_lines(policy, windows) + [
             "", "Effect:", "  AI operations that an AI Access Rule allows may run on %s as %s." % (name, " or ".join(policy["accounts"]))]
         lines.append("  Commands have all rights of that account. The directories limit file access, not what a command can do.")
@@ -287,7 +290,7 @@ def _approve_step(plane, io, client) -> None:
             continue
         break
     settle(io)
-    decide(plane, client["id"], policy, seen=found["decision"])
+    decide(plane, client["id"], reviewed, seen=found["decision"])
     await_agents(plane, io, [client["id"]])
 
 
@@ -310,7 +313,11 @@ def await_agents(plane, io, client_ids, seconds=75) -> bool:
             found, name = host_execution(plane, client), client["label"] or client_id
             if found["state"] == "pending" or found["state"] == "approved" and plane.ai_executor_status(client) != "ready":
                 continue
-            answer = (found["managed"] or {}).get("policy") or {}
+            if found["managed"] is None:
+                waiting.remove(client_id)
+                _emit(io, "%s: its Agent is of an earlier release and does not hear of it. This Server refuses AI operations there." % name)
+                continue
+            answer = found["managed"].get("policy") or {}
             if found["state"] == "withdrawn" and answer.get("state") not in ("withdrawn", "blocked"):
                 continue
             waiting.remove(client_id)
@@ -350,8 +357,11 @@ def menu(plane, io, client) -> int:
 
     def entries():
         found = host_execution(plane, present())
-        if found["managed"] is None or found["state"] == "unsupported":
+        if found["state"] == "unsupported":
             return []
+        if found["managed"] is None:
+            return ([("Withdraw the approval", lambda io: _withdraw_step(plane, io, present()))]
+                    if found["decision"] and found["decision"]["policy"] else [])
         have = found["state"] in ("local", "approved", "pending", "refused", "changed")
         offered = [("Change the approval" if have else "Approve an account", lambda io: _approve_step(plane, io, present()))]
         if have or found["decision"] and found["decision"]["policy"]:
@@ -372,12 +382,15 @@ def approve_step(plane, io, hosts) -> None:
     if len(hosts) == 1:
         return _approve_step(plane, io, hosts[0][1])
     linux = [(name, client) for name, client in hosts if _platform(plane, client) != "windows"]
-    reported = {name: {item["name"]: item for item in host_execution(plane, client)["managed"]["accounts"]} for name, client in linux}
+    seen = {name: host_execution(plane, client) for name, client in linux}
+    reported = {name: {item["name"]: item for item in found["managed"]["accounts"]} for name, found in seen.items()}
     common = [account for account in next(iter(reported.values()), {}) if all(
         account in found and 1000 <= found[account]["uid"] < 60000 for found in reported.values())]
     if not common:
         raise ControlPlaneError("These hosts share no ordinary account. Approve each one: sudo drlink set managed-host")
     account = _ask_choice(io, "Which account may AI commands use on these hosts?", common)
+    reviewed = {name: checked_policy({"default": account, "accounts": {account: _home(reported[name][account])}},
+                                     seen[name]["managed"], windows=False) for name, _client in linux}
     lines = ["%-13s: %s" % (name, "%s, home %s" % (account, reported[name][account]["home"])) for name, _client in linux]
     lines += ["", "Effect:", "  AI operations that an AI Access Rule allows may run on these hosts as %s." % account,
               "  Commands have all rights of that account. The directories limit file access, not what a command can do."]
@@ -387,7 +400,13 @@ def approve_step(plane, io, hosts) -> None:
     if action != "apply":
         raise WizardCancelled()
     settle(io)
+    stored = []
     for name, client in linux:
-        decide(plane, client["id"], {"default": account, "accounts": {account: _home(reported[name][account])}},
-               seen=host_execution(plane, client)["decision"])
-    await_agents(plane, io, [client["id"] for _name, client in linux])
+        try:
+            decide(plane, client["id"], reviewed[name], seen=seen[name]["decision"])
+            stored.append(client["id"])
+        except ControlPlaneError as exc:
+            _emit(io, "ERROR: %s: %s" % (name, str(exc).removeprefix("ERROR:").strip()))
+    if not stored:
+        raise ControlPlaneError("None of these hosts was approved.")
+    await_agents(plane, io, stored)

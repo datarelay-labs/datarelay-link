@@ -145,6 +145,7 @@ function Get-FrpAiExecutorProfile {
     param([switch]$ForStatus)
     $path = Get-FrpAiExecutorProfilePath
     if (-not (Test-FrpAiProfileAcl $path)) { return $null }
+    if (Test-FrpExecutionBlocked) { return $null }     # the stop of this host counts before the approval is gone
     try {
         if ((Get-Item -LiteralPath $path).Length -gt 16384) { return $null }
         $profile = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -203,6 +204,40 @@ function Get-FrpExecutionReceiptPath { Join-Path (Get-FrpStateDir) 'ai-execution
 function Get-FrpExecutionEnrollment {
     $pem = ([string](Get-FrpPublicKeyPem -PrivatePem (Read-FrpIdentityKey))).Replace("`r`n", "`n").Trim() + "`n"
     return (Get-FrpSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes($pem)))
+}
+
+function Invoke-FrpWithExecutionLock {
+    <# One at a time changes what is approved here: a decision that is being carried out never undoes a stop of this host. #>
+    param([Parameter(Mandatory = $true)][scriptblock]$Action)
+    $until = [DateTime]::UtcNow.AddSeconds(30)
+    $held = $null
+    while (-not $held) {
+        try {
+            $held = New-Object IO.FileStream((Join-Path (Get-FrpStateDir) 'ai-execution-policy.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch [IO.IOException] {
+            if ([DateTime]::UtcNow -gt $until) { throw 'ERROR: another change of AI execution on this host does not end. Nothing was changed. Try again.' }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    try { return (& $Action) } finally { $held.Dispose() }
+}
+
+function Test-FrpExecutionBlocked {
+    <# Whether an administrator of this host stopped AI operations. A record that cannot be read stops them too. #>
+    $path = Get-FrpExecutionReceiptPath
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    if (-not (Test-FrpAiProfileAcl $path)) { return $true }
+    try {
+        $stored = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
+        return ($stored.blocked -isnot [bool] -or $stored.blocked)
+    } catch { return $true }
+}
+
+function Get-FrpLocalExecutionReceipt {
+    <# The record for an administrator of this host: a damaged one must not stand in the way of a stop. #>
+    try { return (Read-FrpExecutionReceipt) } catch {
+        return [pscustomobject]@{ enrollment=''; serial=[long]0; id=''; state='unreadable'; reason=''; blocked=(Test-FrpExecutionBlocked) }
+    }
 }
 
 function Read-FrpExecutionReceipt {
@@ -277,6 +312,11 @@ function Invoke-FrpExecutionPolicy {
       that a later one has replaced, throws and changes nothing.
     #>
     param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Policy)
+    return (Invoke-FrpWithExecutionLock { Invoke-FrpLockedExecutionPolicy -Policy $Policy })
+}
+
+function Invoke-FrpLockedExecutionPolicy {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Policy)
     $fields = @($Policy.Keys | Sort-Object)
     if (($fields -join ',') -cne 'enrollment,host,id,policy,serial,version' -or [string]$Policy['version'] -cne '1' -or
         [string]$Policy['serial'] -cnotmatch '^[1-9][0-9]{0,17}$' -or [string]$Policy['id'] -cnotmatch '^[0-9a-f]{64}$' -or
@@ -336,11 +376,11 @@ function Invoke-FrpExecutionPolicy {
 
 function Show-FrpAiExecution {
     $approved = Get-FrpAiExecutorProfile -ForStatus
-    $receipt = Read-FrpExecutionReceipt
+    $receipt = Get-FrpLocalExecutionReceipt
     Write-Host 'AI execution on this Agent Host'
     Write-Host '==============================='
     Write-Host ''
-    Write-Host ('Status   : {0}' -f $(if ($receipt.blocked) { 'Blocked on this host by its administrator' } else { Get-FrpAiExecutorStatusText }))
+    Write-Host ('Status   : {0}' -f $(if ($receipt.state -eq 'unreadable') { 'Refused: the record of the decisions of the Server cannot be read' } elseif ($receipt.blocked) { 'Blocked on this host by its administrator' } else { Get-FrpAiExecutorStatusText }))
     if ($approved) {
         Write-Host ('Account  : {0}' -f $(if ($approved.AccountSid -eq 'S-1-5-18') { 'SYSTEM (S-1-5-18)' } else { $approved.AccountSid }))
         Write-Host ('Commands : {0}' -f $(if ($approved.AllowCommandExec) { 'approved' } else { 'not approved' }))
@@ -355,20 +395,23 @@ function Show-FrpAiExecution {
 
 function Set-FrpExecutionBlock {
     param([Parameter(Mandatory = $true)][bool]$Blocked)
-    $receipt = Read-FrpExecutionReceipt
-    if (-not $receipt.enrollment) { $receipt.enrollment = Get-FrpExecutionEnrollment }
-    $receipt.blocked = $Blocked
-    $receipt.state = $(if ($Blocked) { 'blocked' } else { 'none' })
-    $receipt.reason = ''
-    Save-FrpExecutionReceipt $receipt     # first: nothing brings the approval back from here on
-    if ($Blocked) { Remove-FrpAiExecutorProfile }
+    Invoke-FrpWithExecutionLock {
+        $receipt = Get-FrpLocalExecutionReceipt
+        if (-not $receipt.enrollment) { try { $receipt.enrollment = Get-FrpExecutionEnrollment } catch { $receipt.enrollment = '' } }
+        $receipt.blocked = $Blocked
+        $receipt.state = $(if ($Blocked) { 'blocked' } else { 'none' })
+        $receipt.reason = ''
+        if (-not $Blocked) { Remove-FrpAiExecutorProfile }     # what was approved before the stop does not come back with its end
+        Save-FrpExecutionReceipt $receipt     # from here on no command starts
+        if ($Blocked) { Remove-FrpAiExecutorProfile }
+    }
 }
 
 function Set-FrpAiExecution {
     <# "system execution configure": only the block of this host is decided here. #>
     if (-not (Test-FrpExecutionTreeAcl)) { Write-Host ('ERROR: {0}. No changes were applied.' -f (Get-FrpAiExecutorStatusText)); return 1 }
     if (-not (Test-FrpIsEnrolled)) { Write-Host 'ERROR: this host is not enrolled. No changes were applied.'; return 1 }
-    if (-not (Read-FrpExecutionReceipt).blocked) {
+    if (-not (Get-FrpLocalExecutionReceipt).blocked) {
         Show-FrpAiExecution
         return 0
     }
@@ -386,8 +429,14 @@ function Set-FrpAiExecution {
 }
 
 function Clear-FrpAiExecution {
-    if (-not (Test-FrpIsEnrolled)) { Write-Host 'ERROR: this host is not enrolled. No changes were applied.'; return 1 }
-    if ((Read-FrpExecutionReceipt).blocked) { Write-Host 'AI commands are blocked on this host already. Lift it: drlink system execution configure'; return 0 }
+    $held = Test-Path -LiteralPath (Get-FrpAiExecutorProfilePath)
+    if (-not $held -and -not (Test-FrpIsEnrolled)) { Write-Host 'ERROR: this host is not enrolled. No changes were applied.'; return 1 }
+    $receipt = Get-FrpLocalExecutionReceipt
+    if ($receipt.blocked) {
+        if ($held -or $receipt.state -eq 'unreadable') { Set-FrpExecutionBlock -Blocked $true }     # complete a stop that was interrupted
+        Write-Host 'AI commands are blocked on this host already. Lift it: drlink system execution configure'
+        return 0
+    }
     if (-not (Confirm-FrpV24Destructive 'Stop AI commands on this host now? The Server cannot approve them again until you lift it.')) {
         Write-Host 'Cancelled. No changes were applied.'
         return 1
@@ -1706,8 +1755,10 @@ function Invoke-FrpLifecycleWorkerCycle {
             # A fault in it never stops the services; it comes again with the next heartbeat.
             if ($heartbeat -is [System.Collections.IDictionary] -and $heartbeat['execution_policy'] -is [System.Collections.IDictionary]) {
                 try {
-                    $null = Invoke-FrpExecutionPolicy -Policy $heartbeat['execution_policy']
-                    $null = Invoke-FrpAgentLifecycle -State 'connected'
+                    $before = ConvertTo-Json -Compress -InputObject (Get-FrpLocalExecutionReceipt)
+                    $after = ConvertTo-Json -Compress -InputObject (Invoke-FrpExecutionPolicy -Policy $heartbeat['execution_policy'])
+                    # The Server repeats an open decision with each answer; only a new result is reported at once.
+                    if ($after -cne $before) { $null = Invoke-FrpAgentLifecycle -State 'connected' }
                 } catch { $result.ExecutionPolicy = Get-FrpWorkerFailureClass $_ }
             }
             $result.Lifecycle = if ($rc -eq 0) { 'SYNC_OK' } else { 'SYNC_FAILED' }

@@ -73,6 +73,8 @@ def host_execution(plane, client) -> dict:
     reason = ""
     if _platform(plane, client) == "macos":
         state = "unsupported"
+    elif managed is None and decision is not None and decision["policy"] is None:
+        state = "withdrawn"
     elif managed is None:
         # Windows has always decided by itself without a word about it; on Linux the claim has the approval.
         state = "own" if windows else "local" if running and decision is None else "update"

@@ -82,6 +82,37 @@ try {
     Assert-FrpTrue (-not (Test-Path -LiteralPath $profilePath)) 'lifting it approves nothing by itself'
     Assert-FrpEqual 'applied' (Invoke-FrpExecutionPolicy -Policy (New-Decision 8 'b')).state 'the present decision applies again'
 
+    # A stop whose second half failed counts all the same, and asking again completes it.
+    $bytes = [IO.File]::ReadAllText($profilePath)
+    Set-FrpExecutionBlock -Blocked $true
+    [IO.File]::WriteAllText($profilePath, $bytes)
+    Assert-FrpTrue ($null -eq (Get-FrpAiExecutorProfile -ForStatus)) 'an approval that is left over is of no use'
+    Assert-FrpTrue ($null -eq (Get-FrpExecutionReport).managed.generation) 'and is not reported'
+    Assert-FrpEqual 0 (Clear-FrpAiExecution) 'the stop once more'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath $profilePath)) 'removes it'
+    [IO.File]::WriteAllText($profilePath, $bytes)
+    Set-FrpExecutionBlock -Blocked $false
+    Assert-FrpTrue (-not (Test-Path -LiteralPath $profilePath)) 'and the end of the stop does not bring it back'
+
+    # A damaged record refuses AI commands and does not stand in the way of a stop.
+    $null = Invoke-FrpExecutionPolicy -Policy (New-Decision 8 'b')
+    [IO.File]::WriteAllText((Get-FrpExecutionReceiptPath), '{')
+    Assert-FrpTrue ($null -eq (Get-FrpAiExecutorProfile -ForStatus)) 'a damaged record refuses'
+    Set-FrpExecutionBlock -Blocked $true
+    Assert-FrpTrue (Read-FrpExecutionReceipt).blocked 'the stop replaces it'
+    Assert-FrpTrue (-not (Test-Path -LiteralPath $profilePath)) 'and ends the approval'
+    Set-FrpExecutionBlock -Blocked $false
+
+    # A decision that is being carried out holds the lock: a stop waits for it and has the last word.
+    $script:OtherChange = New-Object IO.FileStream((Join-Path (Get-FrpStateDir) 'ai-execution-policy.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $script:Naps = 0
+    function Start-Sleep { param($Milliseconds, $Seconds) $script:Naps += 1; $script:OtherChange.Dispose() }
+    Set-FrpExecutionBlock -Blocked $true
+    Assert-FrpEqual 1 $script:Naps 'a stop waits for the decision that is being carried out'
+    Assert-FrpTrue (Read-FrpExecutionReceipt).blocked 'and then counts'
+    Set-FrpExecutionBlock -Blocked $false
+    Remove-Item Function:\Start-Sleep
+
     # -- another enrollment, and an approval from before ------------------------------------------
     $script:Key = (New-FrpEcdsaIdentity).PrivatePem
     Assert-FrpEqual 0 (Read-FrpExecutionReceipt).serial 'another enrollment knows no decision'
@@ -104,6 +135,8 @@ try {
     Assert-FrpEqual 'SYNC_OK' $cycle.Lifecycle 'the services go on'
     Assert-FrpEqual ('c' * 64) (Get-FrpExecutionGeneration) 'the decision of the heartbeat is carried out'
     Assert-FrpEqual 2 $script:Heartbeats 'and reported at once'
+    $null = Invoke-FrpLifecycleWorkerCycle -LifecycleDue
+    Assert-FrpEqual 3 $script:Heartbeats 'the same decision once more is no news'
     Write-FrpTestPass 'test-execution-policy'
 } finally {
     Remove-FrpWindowsTestRoot

@@ -147,7 +147,7 @@ def _read_protected_execution_state(root=None):
 def load_approved_agent_execution(root=None):
     """Return only the approved identity for this existing enrolled Agent."""
     _,state,machine = _read_protected_execution_state(root)
-    return _approved_profile_from_state(state,machine)
+    return usable_execution_profile(state,machine,root)
 
 
 UEI_SECURITY_FLOOR = 2
@@ -228,29 +228,62 @@ def agent_execution_report(root=None):
     try:
         record=load_agent_execution_record(root)
         receipt=execution_policy_receipt(root)
-        profile=record["profile"] if record else None
+        profile=record["profile"] if record and not receipt["blocked"] else None
         report={"state":"approved" if profile else "withdrawn" if record else "none",
                 "refused":approved_accounts(profile)[1] if profile else {}}
     except (ControlPlaneError,OSError,ValueError,KeyError):
         return None
-    report["managed"]={"version":1,"accounts":reportable_accounts(),"blocked":receipt["blocked"],
+    try:accounts=reportable_accounts()
+    except Exception:accounts=[]      # a fault in the list of accounts never stops a heartbeat
+    report["managed"]={"version":1,"accounts":accounts,"blocked":receipt["blocked"],
         "generation":profile["generation"] if profile else None,
         "policy":{key:receipt[key] for key in ("serial","id","state","reason")} if receipt["serial"] else None}
     return report
 
 
-def reportable_accounts() -> list:
-    """Existing accounts of this host that a person or a service could run commands with, and root."""
-    import pwd
+_REMOTE_FILESYSTEMS=("nfs","cifs","smb","autofs","fuse","afs","ceph","glusterfs","9p","lustre")
+_remote_homes={"thread":None,"due":0.0,"known":{}}
+
+
+def _remote_mounts() -> dict:
+    """Mount point -> whether a look at it can wait for another machine; read without touching any of them."""
+    try:lines=Path("/proc/self/mounts").read_text(encoding="utf-8",errors="replace").splitlines()
+    except OSError:return {}
+    return {fields[1].replace("\\040"," "):fields[2].startswith(_REMOTE_FILESYSTEMS)
+            for fields in map(str.split,lines) if len(fields)>2}
+
+
+def _account_identity_digest(name):
     import drlink_mcp_full_control as full
+    try:return full.identity_digest(full._local_account_identity(name))
+    except (full.FullControlDenied,OSError):return None
+
+
+def reportable_accounts() -> list:
+    """Existing accounts of this host that a person or a service could run commands with, and root.
+
+    A heartbeat never waits for a home on another machine: those are looked at every ten minutes beside it.
+    """
+    import pwd,threading,time
+    users=[user for user in sorted(pwd.getpwall(),key=lambda user:(user.pw_uid!=0,user.pw_uid))
+           if user.pw_uid<60000 and user.pw_dir not in ("","/")
+           and Path(user.pw_shell or "/bin/sh").name not in ("nologin","false","sync","shutdown","halt")]
+    mounts=_remote_mounts()
+    def remote(home):
+        at=max((point for point in mounts if home==point or home.startswith(point.rstrip("/")+"/")),key=len,default=None)
+        return at is not None and mounts[at]
+    away=[user.pw_name for user in users if remote(user.pw_dir)]
+    thread=_remote_homes["thread"]
+    if away and (thread is None or not thread.is_alive()) and time.monotonic()>=_remote_homes["due"]:
+        _remote_homes["due"]=time.monotonic()+600
+        def look():
+            for name in away:_remote_homes["known"][name]=_account_identity_digest(name)
+        thread=_remote_homes["thread"]=threading.Thread(target=look,daemon=True)
+        thread.start();thread.join(2)
     found=[]
-    for user in sorted(pwd.getpwall(),key=lambda user:(user.pw_uid!=0,user.pw_uid)):
-        if (user.pw_uid>=60000 or Path(user.pw_shell or "/bin/sh").name in ("nologin","false","sync","shutdown","halt")
-                or user.pw_dir in ("","/") or not Path(user.pw_dir).is_dir()):
-            continue
-        try:identity=full.identity_digest(full._local_account_identity(user.pw_name))
-        except (full.FullControlDenied,OSError):continue
-        found.append({"name":user.pw_name,"uid":user.pw_uid,"home":user.pw_dir,"identity":identity})
+    for user in users:
+        identity=_remote_homes["known"].get(user.pw_name) if user.pw_name in away else _account_identity_digest(user.pw_name)
+        if identity:found.append({"name":user.pw_name,"uid":user.pw_uid,"home":user.pw_dir,"identity":identity})
     return found[:128]
 
 
@@ -277,23 +310,55 @@ def execution_policy_receipt(root=None) -> dict:
 
     A record of an earlier enrollment says nothing about this one, except that a block goes on.
     """
+    receipt=_stored_execution_receipt(root)
+    if receipt is None:
+        # An approval that an earlier release withdrew here was a decision of this host's administrator.
+        record=load_agent_execution_record(root)
+        return dict(_NO_RECEIPT,blocked=record is not None and record["profile"] is None)
+    if receipt["enrollment"]!=agent_execution_enrollment(root):
+        return dict(_NO_RECEIPT,blocked=receipt["blocked"])
+    return receipt
+
+
+_NO_RECEIPT={"version":1,"enrollment":"","serial":0,"id":"","state":"none","reason":"","blocked":False}
+
+
+def _stored_execution_receipt(root=None):
+    """The record as it is on disk, for whichever enrollment; None when there is none."""
     path=_execution_policy_path(root)
-    empty={"version":1,"enrollment":"","serial":0,"id":"","state":"none","reason":"","blocked":False}
     try:
         info=path.lstat()
     except FileNotFoundError:
-        # An approval that an earlier release withdrew here was a decision of this host's administrator.
-        record=load_agent_execution_record(root)
-        return dict(empty,blocked=record is not None and record["profile"] is None)
+        return None
     if not stat.S_ISREG(info.st_mode) or info.st_uid!=path.parent.stat().st_uid or info.st_mode&0o077:
         raise ControlPlaneError("Unsafe record of the Server's execution decisions")
     receipt=json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(receipt,dict) or set(receipt)!=set(empty) or type(receipt["serial"]) is not int
+    if (not isinstance(receipt,dict) or set(receipt)!=set(_NO_RECEIPT) or type(receipt["serial"]) is not int
             or type(receipt["blocked"]) is not bool or receipt["version"]!=1):
         raise ControlPlaneError("Invalid record of the Server's execution decisions")
-    if receipt["enrollment"]!=agent_execution_enrollment(root):
-        return dict(empty,blocked=receipt["blocked"])
     return receipt
+
+
+def execution_blocked(root=None) -> bool:
+    """Whether an administrator of this host stopped AI operations. A record that cannot be read stops them too."""
+    try:
+        receipt=_stored_execution_receipt(root)
+    except Exception:
+        return True
+    return receipt is not None and receipt["blocked"]
+
+
+def local_execution_receipt(root=None) -> dict:
+    """The record for an administrator of this host: a damaged one must not stand in the way of a stop."""
+    try:
+        return execution_policy_receipt(root)
+    except Exception:
+        return dict(_NO_RECEIPT,state="unreadable",blocked=execution_blocked(root))
+
+
+def usable_execution_profile(state,machine,root=None):
+    """The approval that a command may use now. The stop of this host counts before its approval is gone."""
+    return None if execution_blocked(root) else _approved_profile_from_state(state,machine)
 
 
 def _store_execution_receipt(root,receipt):
@@ -370,6 +435,9 @@ def apply_execution_policy(message,root=None) -> dict:
             raise ControlPlaneError("The Server sent a decision that a later one has replaced")
         record=load_agent_execution_record(root)
         held=record["profile"] if record else None
+        if _stored_execution_receipt(root) is None:
+            # First, so that an interruption below is not read as a withdrawal that was made on this host.
+            _store_execution_receipt(root,dict(receipt,enrollment=enrollment))
         receipt=dict(receipt,version=1,enrollment=enrollment,serial=message["serial"],id=message["id"],reason="")
         token,generation=agent_enrollment_token(root),record["generation"] if record else None
 
@@ -400,14 +468,23 @@ def set_execution_block(blocked,root=None) -> dict:
     decision of the Server applies again with the next heartbeat."""
     if os.geteuid()!=0:
         raise ControlPlaneError("This needs an administrator of this host")
-    with _execution_policy_lock(root):
-        receipt=dict(execution_policy_receipt(root),blocked=bool(blocked))
-        receipt["enrollment"]=receipt["enrollment"] or agent_execution_enrollment(root)
-        receipt.update(state="blocked" if blocked else "none",reason="")
-        _store_execution_receipt(root,receipt)     # first: nothing brings the approval back from here on
+    def end_approval():
         record=load_agent_execution_record(root)
-        if blocked and record is not None and record["profile"] is not None:
+        if record is not None and record["profile"] is not None:
             persist_approved_agent_execution(root,None,expected_generation=record["generation"])
+    with _execution_policy_lock(root):
+        receipt=dict(local_execution_receipt(root),blocked=bool(blocked),state="blocked" if blocked else "none",reason="")
+        if not receipt["enrollment"]:
+            try:receipt["enrollment"]=agent_execution_enrollment(root)
+            except Exception:pass          # a stop does not need the identity of this host
+        if not blocked:
+            end_approval()                 # what was approved before the stop does not come back with its end
+            return _store_execution_receipt(root,receipt)
+        _store_execution_receipt(root,receipt)     # from here on no command starts or goes on
+        try:end_approval()
+        except Exception as exc:
+            # An update can hold the state of the Agent for minutes, and a damaged one cannot be changed.
+            logging.getLogger(__name__).info("the stored approval is removed later: %s",exc)
     return receipt
 
 
