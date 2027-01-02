@@ -111,6 +111,15 @@ Person A, person B and a third account C connect their own ChatGPT or Claude to 
 | M-08 | separate team AI identities, scoped Service Account and management calls; inject another Workspace ID/nested reference | no read, discover, graph, count, write, Job or server:self privilege from scope spoofing; Agent OS account approval still required |
 | M-09 | revoke team membership/AI session/role while a Job or Change Plan is pending/executing | pending mutation denied; active access/job rechecked/terminated where contract supports it; no cross-session or other team disruption |
 
+### Stage 4A: Effective Access Analysis (DRL3-4)
+
+Run AEA01–AEA06 from [the AI-first Effective Access contract](V30_EFFECTIVE_ACCESS_ANALYSIS.md#acceptance-v30-aea0106): canonical identity/Host decision parity and scope isolation,
+real request denial evidence, before/after preview correctness (including alternative
+grants and active-work limits), CLI/JSON/Web parity, measured 100-rule p95 and 1,000-rule
+scale, and five novice task journeys. Run CLI/JSON checks before Web graph qualification;
+no new product claims or PASS until verified on the exact candidate. Include these IDs
+in the final acceptance record and rerun affected stages on a later commit.
+
 ### Stage 5: scale
 
 `python3 tests/qualify-100-host.py` on the reference Server, then with 100 Hosts across several Workspaces and one
