@@ -2011,7 +2011,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// A control plane that knows the tokens "a..." and "b..." and counts how often it is asked.
+    /// A control plane that knows the tokens "a..." and "b..." and counts how often it is asked about a caller.
     fn limiter_control(name: &str) -> (AppState, Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicBool>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let path = env::temp_dir().join(format!("drlink-{name}-{}.sock", std::process::id()));
@@ -2022,12 +2022,18 @@ mod tests {
         let (count, gone) = (asked.clone(), revoked.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                count.fetch_add(1, Ordering::SeqCst);
                 let gone = gone.load(Ordering::SeqCst);
+                let count = count.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     stream.read_to_end(&mut request).await.unwrap();
                     let request: Value = serde_json::from_slice(&request).unwrap();
+                    if request["op"] == "oauth_metadata" {
+                        // For the challenge, once a second for everybody (PublicReply): no question about a caller.
+                        stream.write_all(b"{\"ok\":true,\"base\":\"https://mcp.example.com\"}\n").await.unwrap();
+                        return;
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
                     let token = request["bearer"].as_str().unwrap_or_default();
                     let reply = match token.chars().next() {
                         Some('a') if !gone => json!({"ok":true,"principal":"alpha"}),
