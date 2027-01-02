@@ -554,6 +554,38 @@ def last_contact(client) -> Optional[str]:
     return max(times) if times else None
 
 
+def reported_execution_management(value) -> Optional[dict]:
+    """What an Agent reports for the management of its AI execution by this Server, bounded; None from one that has none."""
+    if not isinstance(value, dict) or value.get("version") != 1:
+        return None
+
+    def text(item, limit):
+        return "".join(c for c in item[:limit] if c.isprintable()) if isinstance(item, str) else ""
+
+    def digest(item):
+        return item if isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) else None
+
+    accounts = []
+    for item in (value["accounts"] if isinstance(value.get("accounts"), list) else [])[:128]:
+        if (isinstance(item, dict) and isinstance(item.get("name"), str) and type(item.get("uid")) is int
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}[$]?", item["name"]) and digest(item.get("identity"))):
+            accounts.append({"name": item["name"], "uid": item["uid"], "home": text(item.get("home"), 4096),
+                             "identity": item["identity"]})
+    policy = value.get("policy")
+    if (not isinstance(policy, dict) or type(policy.get("serial")) is not int or not 0 < policy["serial"] < 2**62
+            or not digest(policy.get("id")) or policy.get("state") not in ("applied", "withdrawn", "refused", "blocked")):
+        policy = None
+    else:
+        policy = {"serial": policy["serial"], "id": policy["id"], "state": policy["state"], "reason": text(policy.get("reason"), 300)}
+    scope = value.get("scope")
+    kept = {"version": 1, "accounts": accounts, "blocked": value.get("blocked") is True, "policy": policy,
+            "generation": digest(value.get("generation"))}
+    if isinstance(scope, dict):     # a Windows host: what its own approval covers
+        kept["scope"] = {"commands": scope.get("commands") is True,
+                         "roots": [text(root, 240) for root in (scope["roots"] if isinstance(scope.get("roots"), list) else [])[:32]]}
+    return kept
+
+
 def managed_host_liveness_fresh(last_seen: Optional[str], *, now_iso: Optional[str] = None) -> bool:
     """True when last_seen is within the AI-executor liveness bound."""
     seen = _parse_ai_job_ts(last_seen)
@@ -2961,6 +2993,7 @@ class ControlPlane:
                           "UNION SELECT ?||id FROM published_services WHERE client_id=?)", (MIGRATION_KEY, client_id, OPENING_KEY, client_id))
         self.conn.execute("DELETE FROM system_meta WHERE key IN (?,?)", (
             AGENT_PLATFORM_KEY + client_id, AGENT_EXECUTION_KEY + client_id))
+        self.conn.execute("DELETE FROM ai_execution_policies WHERE client_id=?", (client_id,))
         cleaned: list[str] = []
         pubs = list(
             self.conn.execute(
@@ -6437,8 +6470,18 @@ class ControlPlane:
         # The account-bound claim and native lifecycle will supply this gate.
         if "ai_execution_version" in client.keys() and client["ai_execution_version"] != 0:
             return False
+        if self._windows_execution_refusal(client) is not None:
+            return False
         last_seen = client["last_seen"] if "last_seen" in client.keys() else None
         return managed_host_liveness_fresh(last_seen)
+
+    def _windows_execution_refusal(self, client) -> Optional[str]:
+        """A Windows host reports no account profile, but which approval of this Server it runs with."""
+        from drlink_control_db import agent_execution_details, execution_policy_refusal
+        if "ai_executor_platform" not in client.keys() or client["ai_executor_platform"] != "windows":
+            return None
+        managed = agent_execution_details(self.conn, client["id"]).get("managed") or {}
+        return execution_policy_refusal(self.conn, client["id"], managed.get("generation"))
 
     def client_effectively_connected(self, client) -> bool:
         """AI-executor readiness. Dispatch uses this; public connectivity does not."""
@@ -6532,9 +6575,16 @@ class ControlPlane:
             return False
         return (client["ai_execution_version"] == 1 and client["ai_execution_worker"] in UEI_WORKERS
                 and bool(client["ai_execution_profile_json"]) and bool(client["ai_execution_enrollment"])
+                and self._execution_policy_refusal(client) is None
                 and self._managed_host_admitted(client)
                 and managed_host_liveness_fresh(client["last_seen"])
                 and not execution_maintenance_pending(self.root))
+
+    def _execution_policy_refusal(self, client) -> Optional[str]:
+        """Why this Server does not accept the account approval that the Agent of this host reports."""
+        from drlink_control_db import execution_policy_refusal
+        profile = json.loads(client["ai_execution_profile_json"] or "null") or {}
+        return execution_policy_refusal(self.conn, client["id"], profile.get("generation"))
 
     def record_agent_platform(self, client_id: str, platform) -> None:
         """What a signed heartbeat says the host runs on. It words hints and grants nothing."""
@@ -6549,15 +6599,21 @@ class ControlPlane:
             self.conn.execute("UPDATE clients SET ai_executor_platform='windows' WHERE id=?", (client_id,))
         self.commit_if_autonomous()
 
-    def record_agent_execution(self, client_id: str, report) -> None:
-        """Why a host runs no AI operation, in its own words. It words hints and grants nothing."""
+    def record_agent_execution(self, client_id: str, report, *, enrollment: Optional[str] = None) -> None:
+        """Why a host runs no AI operation, in its own words, and what it offers for a decision here.
+
+        It words hints and choices. It grants nothing: only ``ai_execution_policies`` does.
+        """
         if not isinstance(report, dict) or report.get("state") not in ("approved", "withdrawn", "none"):
             return  # an Agent from before this report
         refused = report.get("refused")
-        value = json.dumps({"state": report["state"], "refused": {
+        kept = {"state": report["state"], "refused": {
             str(name)[:64]: "".join(c for c in str(reason)[:200] if c.isprintable())
-            for name, reason in sorted((refused if isinstance(refused, dict) else {}).items(), key=str)[:16]}},
-            sort_keys=True)
+            for name, reason in sorted((refused if isinstance(refused, dict) else {}).items(), key=str)[:16]}}
+        managed = reported_execution_management(report.get("managed"))
+        if managed is not None and enrollment:
+            kept["managed"] = dict(managed, enrollment=enrollment)
+        value = json.dumps(kept, sort_keys=True)
         key = AGENT_EXECUTION_KEY + client_id
         known = self.conn.execute("SELECT value FROM system_meta WHERE key=?", (key,)).fetchone()
         if known is None or known[0] != value:
@@ -6743,6 +6799,9 @@ class ControlPlane:
                 or not self._managed_host_admitted(client)):
             raise ControlPlaneError('Account-bound execution not ready')
         profile = v24.normalize_approved_execution_profile(json.loads(client['ai_execution_profile_json']))
+        refusal = self._execution_policy_refusal(client)
+        if refusal:
+            raise ControlPlaneError(refusal)
         operand = arguments.get('path') if capability in FILE_CAPABILITIES else arguments.get('cwd') if capability=='exec' else None
         grant = v24.resolve_ai_execution_grant(self,identity=principal['name'],principal_id=principal_id,
             destination=endpoint['name'],capability=capability,operand=operand,run_as=arguments.get('run_as'),
@@ -6914,6 +6973,9 @@ class ControlPlane:
 
     def unapproved_execution_refusal(self, client_id: str, capability: str, arguments=None) -> Optional[str]:
         """Why an operation that carries no approved account may not run on this host, or None."""
+        host=self.conn.execute("SELECT id,ai_executor_platform FROM clients WHERE id=?",(client_id,)).fetchone()
+        refusal=self._windows_execution_refusal(host) if host is not None else None
+        if refusal:return refusal
         from drlink_control_db import execution_exception,uei_legacy_disabled
         from drlink_v24 import CAP_TO_PERMISSION
         if not uei_legacy_disabled(self.conn,client_id):
@@ -6926,7 +6988,7 @@ class ControlPlane:
                 return "An exception allows no long jobs. Approve execution accounts on the host for them."
             return None
         return ("This host has no execution approval. On the host run 'sudo drlink system update product' and "
-                "'sudo drlink system execution configure'; until then nothing runs there for AI.")
+                "on this Server 'sudo drlink set managed-host'; until then nothing runs there for AI.")
 
     def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
         from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
@@ -6937,6 +6999,10 @@ class ControlPlane:
         row = self.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(client_id,)).fetchone()
         if row is None or row['ai_execution_version']!=0:
             raise ControlPlaneError('Compatible account-bound execution is required')
+        refusal = self._windows_execution_refusal(
+            self.conn.execute('SELECT id,ai_executor_platform FROM clients WHERE id=?',(client_id,)).fetchone())
+        if refusal:
+            raise ControlPlaneError(refusal)
 
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
         self._assert_request_db_identity()

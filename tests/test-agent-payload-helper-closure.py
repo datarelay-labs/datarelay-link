@@ -85,7 +85,8 @@ wizard.v24.detect_cli_role = lambda root: "agent"
 runtime.load_agent_execution_record = lambda root: None
 plane = SimpleNamespace(root="/nonexistent")
 assert wizard._local_execution_review(plane, wizard.ScriptedIO([]), "status") == 0
-for action, answers in (("withdraw", ["n"]), ("configure", ["cancel"])):
+assert wizard._local_execution_review(plane, wizard.ScriptedIO([]), "configure") == 0
+for action, answers in (("withdraw", ["n"]), ("withdraw", ["cancel"])):
     try:
         wizard._local_execution_review(plane, wizard.ScriptedIO(answers), action)
     except wizard.WizardCancelled:

@@ -2089,7 +2089,8 @@ class MCPBridge:
             return _text_result("Authorization: ALLOW\nDelivery: endpoint unavailable", is_error=True)
         if name == "get_host":
             execution_accounts = []
-            if client is not None and client["ai_execution_version"] == 1 and client["ai_execution_profile_json"]:
+            if (client is not None and client["ai_execution_version"] == 1 and client["ai_execution_profile_json"]
+                    and self.plane._execution_policy_refusal(client) is None):
                 try:
                     profile = v24.normalize_approved_execution_profile(
                         json.loads(client["ai_execution_profile_json"]))
@@ -2189,7 +2190,7 @@ class MCPBridge:
         """Name the missing owner step to an identity that may see this host.
 
         An upgrade keeps older Rules and hosts, but account-bound execution also
-        needs a local approval on the host and an account in the Rule.
+        needs an approved account of the host and an account in the Rule.
         """
         def allowed(cap):
             # Only a Rule without an account can match a path or command here.
@@ -2202,7 +2203,8 @@ class MCPBridge:
         steps = []
         if not client['ai_execution_profile_json'] and any(
                 allowed(cap).get('action') == 'ALLOW' for cap in ('list_hosts', 'get_host')):
-            steps.append("run 'sudo drlink system execution configure' on this Managed Host")
+            steps.append("run 'sudo drlink set managed-host %s' on the Server and approve an account for AI commands"
+                         % shlex.quote(str(target['name'])))
         rule = allowed(capability)
         if rule.get('action') == 'ALLOW':
             steps.append("run 'sudo drlink set ai-access %s execution host-default' on the Server"

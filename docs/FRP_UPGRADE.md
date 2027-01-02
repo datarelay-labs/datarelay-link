@@ -425,14 +425,16 @@ digest). That digest is not a substitute for SHA256SUMS verification.
 - From the first release with account-bound execution on, AI file and command
   operations run on a Managed Host only with an approval. Nobody's execution is
   carried over by itself, and never as root unnoticed. The upgrade shows every
-  host first (`--check` only shows): `APPROVED` (accounts approved on the host),
-  `LOCAL` (Windows: the protected profile on the host decides), `EXCEPTION` or
+  host first (`--check` only shows): `APPROVED` (accounts approved for the host),
+  `LOCAL` (Windows: see AI execution accounts of the host), `EXCEPTION` or
   `MISSING` with the step that is needed. When hosts would stop running
   operations a Rule allows, it asks; without a terminal it changes nothing unless
   `DRLINK_ACCEPT_EXECUTION_APPROVALS=1` is set. Connections, Remote Services and
   Agents are not affected.
-- Per host: `sudo drlink system update product`, then
-  `sudo drlink system execution configure`. An AI Access Rule from before the
+- Per host: `sudo drlink system update product` there, then on the Server
+  `sudo drlink set managed-host <HOST>`, AI execution accounts. An approval that was
+  made on a host by an earlier release goes on until the Server decides, and one that
+  was withdrawn there stays blocked until that host lifts it. An AI Access Rule from before the
   upgrade then means the approved default account of that host, when it is not an
   administrative one. A Rule that is new, or whose source, destination or
   permission is changed, names its account (`set ai-access <RULE> execution

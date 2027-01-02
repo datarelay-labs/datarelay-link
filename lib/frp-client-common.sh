@@ -7789,6 +7789,8 @@ PY
     echo "Agent lifecycle service : converged"
   fi
   echo "Enrollment Code : NOT REQUIRED"
+  echo
+  echo "Remote access and AI execution of this host are managed on the Server."
   return 0
 }
 

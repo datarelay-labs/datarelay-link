@@ -85,8 +85,9 @@ Restore and rollback keep the host-local approval record:
 - Once a record exists, software below `UEI_SECURITY_FLOOR` cannot be restored
   over it.
 
-The owner of a host records the approval there with `sudo drlink system execution configure` and takes it back with
-`sudo drlink system execution withdraw`. The record is protected on disk, and restore and rollback check it.
+The owner of this Server records the approval of its own accounts with `sudo drlink system execution configure` and takes
+it back with `sudo drlink system execution withdraw`. Accounts of a Managed Host are approved with `sudo drlink set
+managed-host <HOST>`, AI execution accounts. The record is protected on disk, and restore and rollback check it.
 
 ## Process and output contract
 

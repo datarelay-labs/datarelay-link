@@ -4875,12 +4875,15 @@ Use `set mcp-server` for endpoint/TLS and local execution readiness, then `set a
 3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
    Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission
    Object or Group.
-4. **Run As.** For a group or all hosts it is the default account that each host approved. For one host it is that
+4. **Run As.** For a group or all hosts it is the default account approved for each host. For one host it is that
    default or one approved account; for this Server one of its own approved accounts. It is asked only where there is a
    choice. An administrator account is used only when a Rule for that one host names it.
-5. **Review** with a suggested Rule name, then Apply. Paths, further accounts, the job limit and an expiry are under Edit.
+   Where no account is approved for a chosen host yet, the Wizard offers to approve one in passing.
+5. **How long it is valid.** Permanent, 1 hour, 24 hours, 7 days or another time. Every new Rule says so; a changed Rule
+   shows its present setting, and Enter keeps it. The Review shows the end that Apply stores.
+6. **Review** with a suggested Rule name, then Apply. Paths, further accounts and the job limit are under Edit.
 
-File access is limited to the directories that each host approved for the account that runs. The Rule stores `/**` for
+File access is limited to the directories that were approved on this Server for the account that runs on each host. The Rule stores `/**` for
 that, and at each operation the Server and the host compare the path with the approval of that account on that host: two
 hosts of one Rule open different directories, a changed approval takes effect without a change of the Rule, and a host
 without an approval opens nothing. Paths written in the Rule can only narrow this. They do not confine a command, which
@@ -4894,9 +4897,11 @@ authenticated, the Rule is disabled or has expired, or AI Access enforcement is 
 | State | Meaning |
 |---|---|
 | `READY` | Everything reported is in place. Only a real operation proves that one works; the last one is shown below the table. |
-| `LOCAL APPROVAL REQUIRED`, `LOCAL APPROVAL WITHDRAWN` | No account is approved on the host. |
+| `NOT APPROVED`, `APPROVAL WITHDRAWN` | No account is approved for the host. Approve one here: `set managed-host <HOST>`, AI execution accounts. |
+| `REFUSED BY THE HOST` | The host cannot carry out the approval, for example because an account or a directory is gone; the reason is named. |
+| `BLOCKED ON THE HOST` | An administrator of the host stopped AI execution there. Only that host lifts it: `system execution configure`. |
 | `ACCOUNT CHANGED` | The approved account is no longer the one that was approved; the reason is named. |
-| `ACCOUNT NOT APPROVED THERE`, `RULE NAMES NO ACCOUNT` | The Rule and the approval have no account in common. |
+| `ACCOUNT NOT APPROVED`, `RULE NAMES NO ACCOUNT` | The Rule and the approval have no account in common. |
 | `DEFAULT ACCOUNT IS AN ADMINISTRATOR` | A Rule for several hosts, or for reading, does not use an administrator. |
 | `NO COMMON DIRECTORY`, `START DIRECTORY NOT ALLOWED` | The paths of the Rule do not fit the approved directories. |
 | `HOST OFFLINE`, `WAITING FOR THE AGENT`, `AGENT UPDATE REQUIRED` | The host or its Agent cannot run it now. |

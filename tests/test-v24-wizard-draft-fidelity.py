@@ -98,25 +98,25 @@ class WizardDraftFidelity(unittest.TestCase):
     def test_enter_at_enabled_keeps_a_disabled_rule_disabled(self):
         self._rule("keep-off", enabled=False)
         self.assertEqual(self._saved("keep-off")["enabled"], 0)
-        rc, text = self._wizard("keep-off", ["ubuntu-prod", "lab", "ssh", "", "Apply"])
+        rc, text = self._wizard("keep-off", ["ubuntu-prod", "lab", "ssh", "", "", "Apply"])
         self.assertEqual(rc, 0, text)
         self.assertEqual(self._saved("keep-off")["enabled"], 0, text)
         self.assertIn("Enabled     : NO", text)
 
     def test_edit_after_choosing_no_keeps_the_disabled_draft(self):
-        rc, text = self._wizard("draft-off", ["ubuntu-prod", "lab", "ssh", "n", "Edit",
+        rc, text = self._wizard("draft-off", ["ubuntu-prod", "lab", "ssh", "n", "never", "Edit",
                                               "ubuntu-prod", "lab", "ssh", "", "", "Apply"])
         self.assertEqual(rc, 0, text)
         self.assertEqual(self._saved("draft-off")["enabled"], 0, text)
 
     def test_new_rule_still_defaults_to_enabled(self):
-        rc, text = self._wizard("fresh-on", ["ubuntu-prod", "lab", "ssh", "", "Apply"])
+        rc, text = self._wizard("fresh-on", ["ubuntu-prod", "lab", "ssh", "", "never", "Apply"])
         self.assertEqual(rc, 0, text)
         self.assertEqual(self._saved("fresh-on")["enabled"], 1, text)
 
     def test_abandoned_inline_object_is_not_committed(self):
         rc, text = self._wizard("abandon", [
-            "+ Create Network Object", "tmp-src", "ip", "203.0.113.10", "lab", "ssh", "y", "Edit",
+            "+ Create Network Object", "tmp-src", "ip", "203.0.113.10", "lab", "ssh", "y", "never", "Edit",
             "ubuntu-prod", "lab", "ssh", "y", "", "Apply"])
         self.assertEqual(rc, 0, text)
         self.assertIsNotNone(self._saved("abandon"), text)
@@ -150,21 +150,43 @@ class WizardDraftFidelity(unittest.TestCase):
 
     def test_inline_object_that_stays_selected_is_still_created(self):
         rc, text = self._wizard("keep-inline", [
-            "+ Create Network Object", "kept-src", "ip", "203.0.113.11", "lab", "ssh", "y", "Edit",
+            "+ Create Network Object", "kept-src", "ip", "203.0.113.11", "lab", "ssh", "y", "never", "Edit",
             "kept-src", "lab", "ssh", "y", "", "Apply"])
         self.assertEqual(rc, 0, text)
         self.assertIsNotNone(self.plane.get_object("kept-src"), text)
 
-    def test_expiry_is_an_optional_field_in_the_edit_path_only(self):
-        rc, text = self._wizard("exp-new", ["ubuntu-prod", "lab", "ssh", "y", "Apply"])
-        self.assertEqual(rc, 0, text)
-        self.assertNotIn("Expires (", text, "normal flow must not gain a prompt")
-        self.assertIsNone(v24.rx.row_expires_at(self._saved("exp-new")) if hasattr(v24, "rx") else None)
-        rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "Edit",
-                                             "ubuntu-prod", "lab", "ssh", "y", "24h", "Apply"])
-        self.assertEqual(rc, 0, text)
+    def test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing(self):
+        """A new Rule was stored as permanent without a word; only Edit in the Review led to the question."""
         import drlink_rule_expiry as rx
+        for answer, label, expires in (("never", "permanent", False), ("1h", "", True), ("24h", "", True), ("7d", "", True)):
+            for family, name in (("remote-access", "exp-" + answer), ("internet-access", "net-" + answer)):
+                destination = "lab" if family == "remote-access" else "out"
+                if family == "internet-access" and not self.plane.get_object("out"):
+                    self.plane.set_object_type("out", "fqdn")
+                    self.plane.set_object_value("out", "example.org")
+                rc, text = self._wizard(name, ["ubuntu-prod", destination, "ssh", "y", answer, "Apply"], family)
+                self.assertEqual(rc, 0, text)
+                self.assertIn("How long is this Rule valid?", text)
+                # The Review shows the end that Apply stores.
+                saved = self.plane._get_rule("remote" if family == "remote-access" else "internet", name)
+                self.assertEqual(rx.row_expires_at(saved) is not None, expires, text)
+                self.assertRegex(text, r"Expires     : %s" % (r".*\d{4}-\d\d-" if expires else "permanent"))
+        rc, text = self._wizard("exp-enter", ["ubuntu-prod", "lab", "ssh", "y", "", "cancel"])
+        self.assertIn("Invalid selection", text, "Enter alone chooses nothing for a new Rule")
+        self.assertIsNone(self._saved("exp-enter"))
+
+    def test_an_edit_shows_the_present_end_and_keeps_the_choice_through_the_review(self):
+        import drlink_rule_expiry as rx
+        self._rule("exp-edit")
+        rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "Another time", "90m", "Edit",
+                                             "ubuntu-prod", "lab", "ssh", "y", "", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Keep the present setting: permanent", text)
+        self.assertIn("90m (chosen before)", text)
         self.assertIsNotNone(rx.row_expires_at(self._saved("exp-edit")), text)
+        rc, text = self._wizard("exp-edit", ["cancel"])
+        rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "", "cancel"])
+        self.assertIn("Keep the present setting: expires ", text)
 
     def test_existing_expiry_is_kept_on_enter_and_cleared_by_never(self):
         import drlink_rule_expiry as rx
@@ -179,8 +201,7 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertIsNone(rx.row_expires_at(self._saved("exp-keep")), text)
 
     def test_invalid_expiry_stays_on_the_step_and_changes_nothing(self):
-        rc, text = self._wizard("exp-bad", ["ubuntu-prod", "lab", "ssh", "y", "Edit",
-                                            "ubuntu-prod", "lab", "ssh", "y", "tomorrow", "cancel"])
+        rc, text = self._wizard("exp-bad", ["ubuntu-prod", "lab", "ssh", "y", "Another time", "tomorrow", "cancel"])
         self.assertEqual(rc, 0, text)
         self.assertIn("expires needs", text)
         self.assertIsNone(self._saved("exp-bad"))
@@ -242,7 +263,7 @@ class WizardDraftFidelity(unittest.TestCase):
             with self.subTest(kind=kind):
                 name = "race-" + kind
                 with mock.patch.dict(globals(), {"LabelIO": RacingIO}):
-                    rc, text = self._wizard(name, ["ubuntu-prod", destination, "ssh", "y", "Apply"])
+                    rc, text = self._wizard(name, ["ubuntu-prod", destination, "ssh", "y", "never", "Apply"])
                 self.assertIn("Review", text)
                 self.assertIsNone(self._saved(name), text)
                 self.assertNotEqual(rc, 0, text)
@@ -251,7 +272,7 @@ class WizardDraftFidelity(unittest.TestCase):
         for state, said, effect in (("disabled", "All remote connections are blocked", "DENY"), ("bypassed", "All connections are allowed and the access rules are ignored", "ALLOW")):
             self.plane.conn.execute("UPDATE access_policies SET mode='whitelist', enforcement=? WHERE plane='remote'", (state,))
             self.plane.conn.commit()
-            rc, text = self._wizard("rule-" + state, ["ubuntu-prod", "lab", "ssh", "y", "Apply"])
+            rc, text = self._wizard("rule-" + state, ["ubuntu-prod", "lab", "ssh", "y", "never", "Apply"])
             self.assertEqual(rc, 0, text)
             self.assertIn(said, text)
             self.assertIn("effective access is " + effect, text)

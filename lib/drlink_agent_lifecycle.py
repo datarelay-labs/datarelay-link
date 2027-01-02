@@ -149,7 +149,10 @@ def reconcile_once(root: Optional[str] = None) -> dict:
                 _say("the Agent waits and shows as disconnected on the Server: %s (%s). Complete it with: %s"
                      % (reason, lock.with_name(name), recovery))
                 return {"status": "DEFERRED", "updated": 0, "reason": reason}
-        return _reconcile_once(root)
+        result = _reconcile_once(root)
+    # It takes the lock of software upgrades itself, and a fault in it never stops the services.
+    follow_execution_policy(root)
+    return result
 
 
 REPEAT_SECONDS = 600
@@ -193,6 +196,32 @@ def follow_web_connection(heartbeat, root: Optional[str] = None) -> None:
         logging.getLogger(__name__).warning("web connection is not up to date: %s", exc)
 
 
+# The decision about AI execution that the last signed answer carried.
+_execution_decision = None
+
+
+def follow_execution_policy(root: Optional[str] = None) -> bool:
+    """Carry out what the Server decided about AI execution here, and report it at once."""
+    global _execution_decision
+    decision, _execution_decision = _execution_decision, None
+    if decision is None:
+        return False
+    from drlink_v24_runtime import apply_execution_policy
+    log = logging.getLogger(__name__)
+    try:
+        receipt = apply_execution_policy(decision, root)
+    except Exception as exc:
+        _say("AI execution is not as the Server decided: %s" % exc)
+        return False
+    log.warning("AI execution: decision %d of the Server is %s%s", receipt["serial"], receipt["state"],
+                ": " + receipt["reason"] if receipt["reason"] else "")
+    try:
+        heartbeat_once(root)
+    except Exception as exc:
+        log.warning("the result is reported with the next heartbeat: %s", exc)
+    return True
+
+
 # Set when a heartbeat could not reach the Server. The Server only requests
 # reconciliation after >AGENT_HEARTBEAT_SECONDS of silence, so a shorter outage
 # in which the Server catalog changed would otherwise never reach this Agent.
@@ -202,13 +231,14 @@ _web_names = False
 
 
 def _reconcile_once(root: Optional[str] = None) -> dict:
-    global _reconnect_sync_pending, _web_names
+    global _execution_decision, _reconnect_sync_pending, _web_names
     try:
         heartbeat = heartbeat_once(root)
     except Exception:
         _reconnect_sync_pending = True
         raise
     _web_names = bool((heartbeat or {}).get("web_names"))
+    _execution_decision = (heartbeat or {}).get("execution_policy")
     follow_web_connection(heartbeat, root)
     reconnect_sync = _reconnect_sync_pending
     server_requests_reconciliation = bool((heartbeat or {}).get("reconcile_required", False))

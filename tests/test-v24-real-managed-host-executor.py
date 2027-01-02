@@ -742,7 +742,7 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         """After an upgrade every command answered only "Account-bound execution not ready"."""
         import pwd
         import drlink_mcp_full_control as full
-        host="'sudo drlink system execution configure' on this Managed Host"
+        host="'sudo drlink set managed-host %s' on the Server and approve an account for AI commands"%HOST_A
         rule="'sudo drlink set ai-access ops-%s execution host-default' on the Server"%HOST_A
         report=lambda profile:mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,
             execution={'version':1,'profile':profile,**({'worker':'native-job-v1'} if profile else {})})

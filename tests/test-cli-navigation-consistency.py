@@ -783,7 +783,7 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         impact = catalog._IMPACT_BY_PATH[("system", "execution")]
         workflow = next(row for row in catalog.WORKFLOWS if row[0] == "AI Access lifecycle")
         self.assertIn("does not run an OS operation", impact)
-        self.assertIn("system execution configure", workflow[2])
+        self.assertIn("set managed-host", workflow[2])
         self.assertIn("authenticated MCP operation", workflow[2])
         self.assertIn("Managed Host Group", workflow[2])
 

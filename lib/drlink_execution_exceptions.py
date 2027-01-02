@@ -2,8 +2,8 @@
 
 An operation runs on a host only with an approval:
 
-* execution accounts approved on the host (``system execution configure`` there),
-* the protected local profile of a Windows host, which that host checks itself, or
+* execution accounts approved on this Server for that host (``set managed-host``), or on the host
+  itself before the Server managed them, or
 * an exception for a host whose Agent is too old for approvals. An administrator
   approves it here for one host, naming the account the Agent runs as, the
   permissions and the number of days. It ends by itself, by a withdrawal, by a
@@ -31,8 +31,8 @@ from drlink_control_db import (
 # An Agent without approvals runs every operation as itself, and its service is root's.
 AGENT_ACCOUNT = "root"
 PERMISSIONS = ("host-info", "process-read", "file-read", "file-write", "file-upload", "file-download", "command-exec")
-UPDATE_THEN_APPROVE = "on the host: sudo drlink system update product, then sudo drlink system execution configure"
-APPROVE = "on the host: sudo drlink system execution configure"
+UPDATE_THEN_APPROVE = "on the host: sudo drlink system update product, then on this Server: sudo drlink set managed-host"
+APPROVE = "on this Server: sudo drlink set managed-host"
 
 
 def _columns(conn, table):
@@ -89,13 +89,13 @@ def review(conn, now=None):
         profile = json.loads(item["ai_execution_profile_json"] or "null")
         exception = execution_exception(conn, item["id"], now) if ended and not item["ai_execution_version"] else None
         if profile:
-            host.update(state="approved", detail="accounts approved on the host: " + ", ".join(sorted(profile.get("accounts") or {})))
+            host.update(state="approved", detail="accounts approved: " + ", ".join(sorted(profile.get("accounts") or {})))
         elif item["ai_execution_version"]:
-            host.update(state="missing", detail="no accounts approved on the host", remedy=APPROVE)
+            host.update(state="missing", detail="no accounts approved", remedy=APPROVE)
         elif platforms.get(item["id"]) == "macos":
             host.update(state="none", detail="AI operations do not run on macOS; its other services are not concerned")
         elif item["ai_executor_platform"] == "windows":
-            host.update(state="local", detail="Windows: decided by the protected profile on the host")
+            host.update(state="local", detail="Windows: see AI execution accounts in set managed-host")
         elif exception:
             host.update(state="exception", detail="exception for account %s, %s, until %s" % (
                 exception["account"], ", ".join(exception["permissions"]), exception["expires_at"]), remedy=UPDATE_THEN_APPROVE)
@@ -144,7 +144,7 @@ def approve(plane, name, *, account, permissions, days, approved_by):
     if plane.conn.execute("SELECT 1 FROM system_meta WHERE key=? AND value='macos'", (AGENT_PLATFORM_KEY + host["id"],)).fetchone():
         raise ControlPlaneError("AI operations do not run on macOS. No changes were applied.")
     if host["ai_executor_platform"] == "windows":
-        raise ControlPlaneError("A Windows host decides by its own protected profile. No changes were applied.")
+        raise ControlPlaneError("A Windows host needs no exception: " + APPROVE + ". No changes were applied.")
     if account != AGENT_ACCOUNT:
         raise ControlPlaneError("The Agent on this host can run operations only as %s. No changes were applied." % AGENT_ACCOUNT)
     chosen = [permission for permission in PERMISSIONS if permission in permissions]

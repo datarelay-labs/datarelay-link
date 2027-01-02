@@ -1072,6 +1072,75 @@ CREATE TABLE IF NOT EXISTS ai_execution_exceptions (
 """
 
 
+# What an administrator of this Server decided about the accounts that AI operations use on a host.
+# One row for each host; ``policy_json`` NULL is a withdrawal. ``serial`` only grows, and ``policy_id`` is
+# also the generation of the approval that the Agent then keeps, so what runs there can be compared with it.
+EXECUTION_POLICIES_SQL = """
+CREATE TABLE IF NOT EXISTS ai_execution_policies (
+  client_id TEXT PRIMARY KEY,
+  serial INTEGER NOT NULL,
+  policy_id TEXT NOT NULL,
+  enrollment TEXT NOT NULL,
+  policy_json TEXT,
+  decided_by TEXT NOT NULL,
+  decided_at TEXT NOT NULL
+);
+"""
+
+
+def agent_execution_details(conn: sqlite3.Connection, client_id: str) -> dict:
+    """What the Agent said about AI execution with its last signed heartbeat."""
+    row=conn.execute("SELECT value FROM system_meta WHERE key=?",(AGENT_EXECUTION_KEY+client_id,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def execution_policy(conn: sqlite3.Connection, client_id: str) -> Optional[dict]:
+    """The decision of this Server about one host, or None when it never made one."""
+    row=conn.execute("SELECT serial,policy_id,enrollment,policy_json,decided_by,decided_at FROM ai_execution_policies "
+                     "WHERE client_id=?",(client_id,)).fetchone()
+    if row is None:return None
+    return {"serial":row[0],"id":row[1],"enrollment":row[2],"policy":json.loads(row[3]) if row[3] else None,
+            "decided_by":row[4],"decided_at":row[5]}
+
+
+def execution_policy_message(conn: sqlite3.Connection, client_id: str) -> Optional[dict]:
+    """The decision as the signed answer to a heartbeat of this host carries it, or None when nothing is open.
+
+    It names the host and the enrollment it was made for, so an Agent can tell a decision for another one.
+    """
+    managed=agent_execution_details(conn,client_id).get("managed")
+    decision=execution_policy(conn,client_id)
+    if managed is None or decision is None or managed["enrollment"]!=decision["enrollment"]:return None
+    known=managed.get("policy") or {}
+    settled=("applied",) if decision["policy"] else ("withdrawn",)
+    if (known.get("serial"),known.get("id"))==(decision["serial"],decision["id"]) and known.get("state") in settled:
+        return None
+    return {"version":1,"host":client_id,"enrollment":decision["enrollment"],"serial":decision["serial"],
+            "id":decision["id"],"policy":decision["policy"]}
+
+
+def execution_policy_refusal(conn: sqlite3.Connection, client_id: str, generation: Optional[str]) -> Optional[str]:
+    """Why the approval that a host reports does not count here, or None.
+
+    ``generation`` names the approval that the Agent runs with. An approval made on the host before this
+    Server managed it goes on until the Server decides. From then on only the present decision counts: a
+    withdrawal or a change ends the older one here at once, before the Agent has heard of it.
+    """
+    managed=agent_execution_details(conn,client_id).get("managed")
+    decision=execution_policy(conn,client_id)
+    if decision is None:
+        known=(managed or {}).get("policy") or {}
+        return ("This Server has no record of the approval on this host. Approve it again"
+                if generation is not None and known.get("id")==generation else None)
+    if managed is not None and managed.get("enrollment")!=decision["enrollment"]:
+        return "This host was enrolled again after its AI execution was approved. Approve it again"
+    if decision["policy"] is None:
+        return "AI execution on this host was withdrawn on this Server"
+    if generation!=decision["id"]:
+        return "The Agent has not applied the present approval of this Server"
+    return None
+
+
 def execution_exception(conn: sqlite3.Connection, client_id: str, now: Optional[str] = None) -> Optional[dict]:
     """The exception that is in force for a host whose Agent knows no approvals, or None.
 
@@ -1794,6 +1863,7 @@ def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
             if column not in cols:
                 conn.execute("ALTER TABLE clients ADD COLUMN " + column + " " + definition)
         conn.execute(EXECUTION_EXCEPTIONS_SQL)
+        conn.execute(EXECUTION_POLICIES_SQL)
 
 
 def initialize(conn: sqlite3.Connection) -> None:

@@ -173,7 +173,7 @@ AI authentication
 AI Access policy
 destination selector
 Permission Object / Permission Group
-execution account and default folder that the owner approved on the target host (`system execution status` there)
+execution account and default folder approved for the target host (`set managed-host <HOST>`, AI execution accounts)
 local account eligibility and direct-file roots
 target OS permissions
 ```

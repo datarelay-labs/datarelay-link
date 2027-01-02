@@ -1117,7 +1117,7 @@ while True:
         item = next(r for r in catalog.NAVIGATION_TREE["server.hosts"] if r[0] == "server_hosts_manage")
         self.assertEqual(item[3:], ("command", "set managed-host"))
         self.plane.upsert_client("f" * 32, label="audit-agent", hostname="audit-agent", connected=True)
-        before, script = self.plane.current_revision(), wizard.ScriptedIO(["audit-agent", "7", "9"])
+        before, script = self.plane.current_revision(), wizard.ScriptedIO(["audit-agent", "8", "10"])
         out = streams.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(run_managed_host_wizard(self.plane, None, script), 0)

@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 
 import drlink_v24 as v24
-from drlink_control_db import AGENT_EXECUTION_KEY, AGENT_PLATFORM_KEY
+from drlink_control_db import (
+    AGENT_PLATFORM_KEY, agent_execution_details, execution_policy, execution_policy_refusal)
 
 HOST_DEFAULT = {"mode": "host-default"}
 READ_ONLY = frozenset({"host-info", "process-read", "file-read"})
@@ -51,13 +52,58 @@ def reported_profile(client):
 
 def _refused_accounts(plane, client) -> dict:
     """Approved accounts that the host refuses now, with its reason; empty from an Agent that does not report it."""
-    row = plane.conn.execute("SELECT value FROM system_meta WHERE key=?", (AGENT_EXECUTION_KEY + client["id"],)).fetchone()
-    return json.loads(row[0])["refused"] if row else {}
+    return agent_execution_details(plane.conn, client["id"]).get("refused") or {}
+
+
+def host_execution(plane, client) -> dict:
+    """Which decision about AI execution on a host counts now, and what the host has made of it.
+
+    state: unsupported (macOS), update (the Agent takes no decision from here), none, local (approved on
+    the host before this Server managed it), own (an earlier Windows Agent, which does not say), approved, pending, refused, changed, withdrawn, blocked,
+    reenrolled, unknown.
+    """
+    details = agent_execution_details(plane.conn, client["id"])
+    managed, decision = details.get("managed"), execution_policy(plane.conn, client["id"])
+    windows = _platform(plane, client) == "windows"
+    profile = None if windows else reported_profile(client)
+    running = (managed or {}).get("generation") if windows else profile["generation"] if profile else None
+    known = (managed or {}).get("policy") or {}
+    answer = known if decision and known.get("id") == decision["id"] else {}
+    refused = details.get("refused") or {}
+    reason = ""
+    if _platform(plane, client) == "macos":
+        state = "unsupported"
+    elif managed is None:
+        # Windows has always decided by itself without a word about it; on Linux the claim has the approval.
+        state = "own" if windows else "local" if running and decision is None else "update"
+    elif managed["blocked"]:
+        state = "blocked"
+    elif decision is None:
+        refusal = execution_policy_refusal(plane.conn, client["id"], running)
+        state = "unknown" if refusal else "changed" if refused else "local" if running else "none"
+    elif decision["enrollment"] != managed["enrollment"]:
+        state = "reenrolled"
+    elif decision["policy"] is None:
+        state = "withdrawn"
+    elif answer.get("state") == "refused":
+        state, reason = "refused", answer["reason"]
+    elif answer and refused:
+        state = "changed"
+    else:
+        state = "approved" if running == decision["id"] else "pending"
+    if state in ("changed", "update") and refused:
+        reason = "; ".join("%s: %s" % item for item in sorted(refused.items()))
+    return {"state": state, "reason": reason, "account": sorted(refused)[0] if refused else None, "managed": managed, "decision": decision, "profile": profile}
 
 
 # -- readiness --------------------------------------------------------------
 READY = "READY"
-APPROVE_THERE = "sudo drlink system execution"
+APPROVE_THERE = "sudo drlink system execution"      # this Server's own accounts
+UNBLOCK_THERE = "sudo drlink system execution configure"    # only an administrator of the host lifts its block
+
+
+def approve_command(host) -> str:
+    return "sudo drlink set managed-host %s" % host
 
 
 def _entry(host, access, account, state, where="", command="", detail=""):
@@ -83,11 +129,15 @@ def host_readiness(plane, host, client, *, execution, capabilities, patterns, ru
         if execution is not None:
             return _entry(host, "Denied", None, "WINDOWS NEEDS ITS OWN RULE", "this Server", "sudo drlink set ai-access",
                           "Choose Individual Managed Host for a Windows host.")
-        account = "Agent's Windows profile"
+        account = "SYSTEM"
+        missing = _missing_decision(host, account, host_execution(plane, client), "drlink system execution configure")
+        if missing:
+            return missing
         if not online:
             return _entry(host, "Allowed", account, "HOST OFFLINE", host, "drlink show status")
         if plane.ai_executor_status(client) != "ready":
-            return _entry(host, "Allowed", account, "LOCAL APPROVAL REQUIRED", host, "drlink system execution configure")
+            return _entry(host, "Allowed", account, "WAITING FOR THE AGENT", host, "drlink system execution",
+                          "It takes AI operations only with an approval.")
         return _entry(host, "Allowed", account, READY)
     if client["ai_execution_version"] == 0:
         exception = execution_exception(plane.conn, client["id"], utc_now_iso())
@@ -97,21 +147,21 @@ def host_readiness(plane, host, client, *, execution, capabilities, patterns, ru
                       "This Agent is from before execution approvals.")
     if execution is None:
         return _entry(host, "Denied", None, "RULE NAMES NO ACCOUNT", "this Server", edit, "Open the Rule and apply it once more.")
-    profile = reported_profile(client)
-    refused = _refused_accounts(plane, client)
+    found = host_execution(plane, client)
+    missing = _missing_decision(host, None, found, UNBLOCK_THERE)
+    if missing:
+        return missing
+    profile = found["profile"]
     if profile is None:
-        if refused:
-            account = sorted(refused)[0]
-            return _entry(host, "Allowed", account, "ACCOUNT CHANGED", host, APPROVE_THERE, "%s: %s." % (account, refused[account]))
-        ended = plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
-                                   (v24.EXECUTION_ENDED_KEY + client["id"],)).fetchone() is not None
-        return _entry(host, "Allowed", None, "LOCAL APPROVAL WITHDRAWN" if ended else "LOCAL APPROVAL REQUIRED", host, APPROVE_THERE)
+        return _entry(host, "Allowed", None, "WAITING FOR THE AGENT", host, "sudo drlink system diagnostics",
+                      "Its AI worker reports within a minute after an approval or a start.")
+    refused = _refused_accounts(plane, client)
     account = profile["default"] if execution == HOST_DEFAULT else execution["default"]
     spec = profile["accounts"].get(account)
     if spec is None:
-        return _entry(host, "Allowed", account, "ACCOUNT NOT APPROVED THERE", host, APPROVE_THERE)
+        return _entry(host, "Allowed", account, "ACCOUNT NOT APPROVED", "this Server", approve_command(host))
     if account in refused:
-        return _entry(host, "Allowed", account, "ACCOUNT CHANGED", host, APPROVE_THERE, "%s: %s." % (account, refused[account]))
+        return _entry(host, "Allowed", account, "ACCOUNT CHANGED", "this Server", approve_command(host), "%s: %s." % (account, refused[account]))
     if spec["administrative"] and (execution == HOST_DEFAULT or set(capabilities) <= READ_ONLY):
         return _entry(host, "Denied", account, "DEFAULT ACCOUNT IS AN ADMINISTRATOR", "this Server", edit,
                       "An administrator is used only when a Rule for this one host names it.")
@@ -127,6 +177,33 @@ def host_readiness(plane, host, client, *, execution, capabilities, patterns, ru
         return _entry(host, "Allowed", account, "WAITING FOR THE AGENT", host, "sudo drlink system diagnostics",
                       "Its AI worker reports within a minute after an approval or a start.")
     return _entry(host, "Allowed", account, READY)
+
+
+def _missing_decision(host, account, found, unblock):
+    """The entry of a host where the present decision does not let anything run; None when it does."""
+    state, here, approve = found["state"], "this Server", approve_command(host)
+    account = account or found["account"]
+    if state in ("approved", "local", "own"):
+        return None
+    if state == "update":
+        return _entry(host, "Allowed", account, "ACCOUNT CHANGED" if found["reason"] else "AGENT UPDATE REQUIRED", host,
+                      "sudo drlink system update product", (found["reason"] + ". " if found["reason"] else "") +
+                      "After the update its accounts are approved here: %s" % approve)
+    if state == "blocked":
+        return _entry(host, "Allowed", account, "BLOCKED ON THE HOST", host, unblock,
+                      "An administrator of the host stopped AI execution there. Only the host can lift that.")
+    if state == "pending":
+        return _entry(host, "Allowed", account, "WAITING FOR THE AGENT", detail="The Agent takes the approval with its next "
+                      "heartbeat, within a minute while the host is connected.")
+    title, detail = {
+        "none": ("NOT APPROVED", ""),
+        "withdrawn": ("APPROVAL WITHDRAWN", ""),
+        "refused": ("REFUSED BY THE HOST", found["reason"]),
+        "changed": ("ACCOUNT CHANGED", found["reason"]),
+        "reenrolled": ("NOT APPROVED", "The host was enrolled again after its approval."),
+        "unknown": ("NOT APPROVED", "The host holds an approval that this Server has no record of."),
+    }[state]
+    return _entry(host, "Allowed", account, title, here, approve, detail.rstrip(".") + "." if detail else "")
 
 
 def _paths_overlap(patterns, roots) -> bool:
@@ -156,7 +233,7 @@ def server_readiness(plane, *, execution, capabilities, rule="") -> dict:
         return _entry(name, "Denied", None, "RULE NAMES NO ACCOUNT", name, ("sudo drlink set ai-access %s" % rule).strip())
     account = None if execution == HOST_DEFAULT else execution["default"]
     if account not in accounts:
-        return _entry(name, "Allowed", account, "ACCOUNT NOT APPROVED THERE", name, APPROVE_THERE)
+        return _entry(name, "Allowed", account, "ACCOUNT NOT APPROVED", name, APPROVE_THERE)
     return _entry(name, "Allowed", account, READY)
 
 

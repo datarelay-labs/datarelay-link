@@ -34,18 +34,21 @@ The Wizard of a Rule (`set ai-access`) asks in this order:
 3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
    Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission
    Object or Group.
-4. **Run As.** For a group or all hosts it is the default account that each host approved. For one host it is that
+4. **Run As.** For a group or all hosts it is the default account approved for each host. For one host it is that
    default or one approved account; for this Server one of its own approved accounts. It is asked only where there is a
    choice. An administrator account is used only when a Rule for that one host names it.
-5. **Review** with a suggested Rule name, then Apply. Paths, further accounts, the job limit and an expiry are under Edit.
+   Where no account is approved for a chosen host yet, the Wizard offers to approve one in passing.
+5. **How long it is valid.** Permanent, 1 hour, 24 hours, 7 days or another time. Every new Rule says so; a changed Rule
+   shows its present setting, and Enter keeps it. The Review shows the end that Apply stores.
+6. **Review** with a suggested Rule name, then Apply. Paths, further accounts and the job limit are under Edit.
 
-File access is limited to the directories that each host approved for the account that runs. The Rule stores `/**` for
+File access is limited to the directories that were approved on this Server for the account that runs on each host. The Rule stores `/**` for
 that, and at each operation the Server and the host compare the path with the approval of that account on that host: two
 hosts of one Rule open different directories, a changed approval takes effect without a change of the Rule, and a host
 without an approval opens nothing. Paths written in the Rule can only narrow this. They do not confine a command, which
 has all rights of its account.
 
-Individual hosts are listed also when they are offline; Network Groups that contain Managed Hosts are offered too. Routed LAN Network Objects (including `enrolled-target-*`) are not AI executors; preserve their Remote Service references. Server-local execution setup reviews eligible OS accounts and optional nonprivileged workspace but does not grant AI access. A rule chooses the authorized host default or an explicitly permitted subset. Under UEI, Managed Host rules may reference the approved host default or explicitly restrict eligible accounts; host-local approval is independent of the central rule. When This Server management is selected without a configured execution profile, offer the same local setup inline; declining or failed verification cancels Rule creation. Local configuration is independently reviewed and survives cancellation of the subsequent Rule. Native read-only file/process grants require an available nonprivileged reader. Switching an existing management Rule to read-only proposes the configured nonprivileged reader as its sole reviewed binding, not the former administrative accounts. CLI and Bundle account edits are reviewed; account-only Bundle changes require confirmation. Invalid per-account roots or default directories make the profile not ready. Legacy singleton read-only access cannot inherit administrative UID 0 authority. No automatic privilege expansion.
+Individual hosts are listed also when they are offline; Network Groups that contain Managed Hosts are offered too. Routed LAN Network Objects (including `enrolled-target-*`) are not AI executors; preserve their Remote Service references. Server-local execution setup reviews eligible OS accounts and optional nonprivileged workspace but does not grant AI access. A rule chooses the authorized host default or an explicitly permitted subset. Under UEI, Managed Host rules may reference the approved host default or explicitly restrict eligible accounts; the approval of an account for a host is independent of the Rule. When This Server management is selected without a configured execution profile, offer the same local setup inline; declining or failed verification cancels Rule creation. Local configuration is independently reviewed and survives cancellation of the subsequent Rule. Native read-only file/process grants require an available nonprivileged reader. Switching an existing management Rule to read-only proposes the configured nonprivileged reader as its sole reviewed binding, not the former administrative accounts. CLI and Bundle account edits are reviewed; account-only Bundle changes require confirmation. Invalid per-account roots or default directories make the profile not ready. Legacy singleton read-only access cannot inherit administrative UID 0 authority. No automatic privilege expansion.
 
 `show ai-access`, `show ai-access <RULE>`, `show ai-identity <NAME>`, `show managed-host <HOST>` and
 `system diagnostics mcp` show for each host of a Rule the account that would run, one state, and the place and command
@@ -55,9 +58,11 @@ authenticated, the Rule is disabled or has expired, or AI Access enforcement is 
 | State | Meaning |
 |---|---|
 | `READY` | Everything reported is in place. Only a real operation proves that one works; the last one is shown below the table. |
-| `LOCAL APPROVAL REQUIRED`, `LOCAL APPROVAL WITHDRAWN` | No account is approved on the host. |
+| `NOT APPROVED`, `APPROVAL WITHDRAWN` | No account is approved for the host. Approve one here: `set managed-host <HOST>`, AI execution accounts. |
+| `REFUSED BY THE HOST` | The host cannot carry out the approval, for example because an account or a directory is gone; the reason is named. |
+| `BLOCKED ON THE HOST` | An administrator of the host stopped AI execution there. Only that host lifts it: `system execution configure`. |
 | `ACCOUNT CHANGED` | The approved account is no longer the one that was approved; the reason is named. |
-| `ACCOUNT NOT APPROVED THERE`, `RULE NAMES NO ACCOUNT` | The Rule and the approval have no account in common. |
+| `ACCOUNT NOT APPROVED`, `RULE NAMES NO ACCOUNT` | The Rule and the approval have no account in common. |
 | `DEFAULT ACCOUNT IS AN ADMINISTRATOR` | A Rule for several hosts, or for reading, does not use an administrator. |
 | `NO COMMON DIRECTORY`, `START DIRECTORY NOT ALLOWED` | The paths of the Rule do not fit the approved directories. |
 | `HOST OFFLINE`, `WAITING FOR THE AGENT`, `AGENT UPDATE REQUIRED` | The host or its Agent cannot run it now. |
@@ -277,7 +282,7 @@ Review           : aella, ubuntu, root; default aella
 
 Select accounts from the target host’s eligible existing OS users, not arbitrary names supplied by an AI. Target-local eligibility and the authenticated AI’s complete matching AI Access Rule must both authorize the chosen account. Existing guided CLI reviews local eligibility and the Rule. Never silently increase the local ceiling. Root grants real administrative authority, including the ability to change DRLink itself. Existing OS escalation rights remain real authority.
 
-**Unified Execution Identity (UEI, owner decision 2026-12-16; Linux development source implemented, not installed-qualified):** the 2026-11-28 Server-self-only policy is superseded for future qualified Managed Hosts. Preserve Agent enrollment, signed transport, AI Access and durable jobs. Configure one existing host-default account locally, optional additional accounts only as needed, and explicit administrative opt-in. Managed Host/group rules resolve the approved default separately on each eligible host, inside one complete matching grant; no inference from Agent service account, no cross-rule union. Missing configuration, stale account identity, or unsupported peers deny AI execution while Remote Access and Internet Access continue. Existing installed versions may still implement the historical Server-self-only interface and Agent identity execution; do not treat that behavior as UEI or advertise unimplemented options. No per-operation confirmation, password storage, IAM/PAM/PEDM or additional policy engine.
+**Unified Execution Identity (UEI, owner decision 2026-12-16; Linux development source implemented, not installed-qualified):** the 2026-11-28 Server-self-only policy is superseded for future qualified Managed Hosts. Preserve Agent enrollment, signed transport, AI Access and durable jobs. Approve one existing host-default account for each host on the Server (owner decision 2027-01-02, replacing the approval on each host), optional additional accounts only as needed, and explicit administrative opt-in. Managed Host/group rules resolve the approved default separately on each eligible host, inside one complete matching grant; no inference from Agent service account, no cross-rule union. Missing configuration, stale account identity, or unsupported peers deny AI execution while Remote Access and Internet Access continue. Existing installed versions may still implement the historical Server-self-only interface and Agent identity execution; do not treat that behavior as UEI or advertise unimplemented options. No per-operation confirmation, password storage, IAM/PAM/PEDM or additional policy engine.
 
 For each qualified execution operation, resolve target and current identity, then choose the explicitly requested `run_as` or a unique effective default. Apply one complete enabled matching rule that authorizes the capability, account and applicable path together; do not union independent rules into a new grant. If matching eligible rules disagree on the implicit default, return an ambiguity error with the authorized choices; explicit `run_as` can select an otherwise fully authorized rule. Never silently choose root or substitute another account. Job operations inherit the original target, immutable identity, UID/account, rule context and cwd; do not accept an account switch. Recheck current entitlement for every call, deny revoked job access and terminate tracked running jobs and descendants on revocation or loss of their grant within a measured bound. Current process-group cleanup does not prove containment of detached descendants; UEI must qualify native containment before claiming it.
 
@@ -285,7 +290,7 @@ For each qualified execution operation, resolve target and current identity, the
 
 **Execution account selection:** an explicitly reviewed host-default reference selects only the host's approved nonadministrative default; an explicit account binding authorizes only the approved choices for the selected target. Optional alternatives and administrators are separately allowed, never inferred from the host's service account or ordinary host-default reference. Dynamic group selection resolves each host independently. A host default change invalidates old grants; subsequent ordinary requests use the newly reviewed default only if a complete Rule authorizes it. No automatic administrator selection or legacy inherited-identity migration. Existing Server-self explicit bindings retain their verified semantics.
 
-**Three different accounts (never conflate them):** (1) the *installer account* is the OS account that ran the Agent installer; it only installs and never decides what an AI may use. (2) the *host-approved account* is chosen on the host itself with `system execution configure` and is the complete set of accounts that host will ever launch for a remote job. (3) the *AI-Access-allowed account* is what a Rule's `accounts`/`default-account` (or `execution host-default`) permits for one AI Identity on one target. A job runs only when the account is in both (2) and (3). The default is a normal nonadministrative account. `root` is used only when both the host approval and the AI Access Rule explicitly list it, and only in its own separate job. Missing approval or a missing Rule choice is a denial: no automatic escalation, and no retry as another account.
+**Three different accounts (never conflate them):** (1) the *installer account* is the OS account that ran the Agent installer; it only installs and never decides what an AI may use. (2) the *host-approved account* is approved for that host on this Server with `set managed-host <HOST>` (AI execution accounts) and is the complete set of accounts that host will ever launch for a remote job; the Server approves its own accounts with `system execution configure`. (3) the *AI-Access-allowed account* is what a Rule's `accounts`/`default-account` (or `execution host-default`) permits for one AI Identity on one target. A job runs only when the account is in both (2) and (3). The default is a normal nonadministrative account. `root` is used only when both the host approval and the AI Access Rule explicitly list it, and only in its own separate job. Missing approval or a missing Rule choice is a denial: no automatic escalation, and no retry as another account.
 
 **Discovery and normal use:** `get_server` exposes the requesting identity's effective native execution context. Managed Host discovery retains existing host information and readiness, not OS account selection. Unsupported targets/capabilities report unsupported, not false READY. Native Server MCP command, Git and applicable file/process calls take optional `run_as`; native command cwd is optional. Default is used when omitted; AI tool descriptions direct development/Git to the project-owning approved account and system changes to explicitly approved root only when appropriate to user intent. Never auto-escalate on permission failure. No need to reconnect OAuth after an ordinary policy edit.
 
@@ -444,11 +449,37 @@ Release qualification must retain real interoperability evidence for every host 
 Pre-v2.4 capability/action records are not an effective authorization source and are retained for recovery and audit. The current CLI shows their count separately; it never lists them as active rules, completes their names or edits/deletes them through the current rule command. Recreate an explicitly reviewed current rule only when needed. Existing canonical rules and saved credentials remain unchanged. No old allow/deny order is automatically translated into a broader WHITELIST grant.
 
 
-### UEI local setup and Rule intent — source checkpoint
+### Execution accounts of a Managed Host: decided on the Server, enforced on the host
 
-The Linux development source exposes `system execution [status|configure|withdraw]`
-on Server and Agent Host; the existing Server MCP setup calls the same reviewed
-workflow. Status reports stored approval, not runtime qualification. A local
+`set managed-host <HOST>`, AI execution accounts, approves, changes and withdraws the OS accounts that AI operations
+may use on one host. Nothing is approved by default, and no step on the host is part of it.
+
+1. The Agent reports the accounts of its host that have a shell and a home, each with a digest of its identity. The
+   administrator of the Server chooses one or more, a default, the directories for files and the start directory. An
+   administrator account (`root`, and `SYSTEM` on Windows) is offered under Advanced and asked for by name.
+2. The decision is stored with a number that only grows, a random ID, the host and the enrollment it was made for. It is
+   recorded like every configuration change (`show revisions`).
+3. The Agent receives it only in the signed answer to its own heartbeat, which is bound to that request. It refuses a
+   decision for another host or an earlier enrollment, one that a later decision replaced, and an account that is gone or
+   is not the one that was chosen. What it accepts becomes its own protected approval, which is what it enforces for every
+   operation.
+4. The Server compares what the Agent runs with the present decision for every operation and lease. A withdrawal or a
+   change ends the earlier approval there at once, also for a host that cannot be reached; waiting operations end, and
+   running commands lose their lease.
+
+An administrator of the host can stop AI execution there at any time with `system execution withdraw`; the Server shows
+`BLOCKED ON THE HOST` and cannot lift it. `system execution configure` on the host lifts the block, and the present
+decision of the Server applies again. `system execution` on a host shows what is approved there.
+
+**Hosts from before.** An approval that was made on the host itself goes on after an update until the Server decides;
+then the decision replaces it. An approval that was withdrawn on the host counts as a block of that host. An Agent of an
+earlier release shows `AGENT UPDATE REQUIRED`. After a new enrollment, and after this Server was restored from a backup
+that is older than the last decision, the host needs a new approval.
+
+### Rule intent
+
+`system execution [status|configure|withdraw]` on the Server approves the accounts of the Server itself; the MCP Server
+setup calls the same reviewed workflow. Status reports the stored approval, not runtime qualification. A local
 administrator chooses existing accounts, roots, default cwd and explicit
 administrative intent, then reviews and confirms. Withdrawal retains a
 generation marker. No user account, OS permissions or central AI Access Rule

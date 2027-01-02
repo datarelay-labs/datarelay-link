@@ -40,8 +40,8 @@ def _config(plane) -> dict:
     return load_config(Path(plane.root or "/") / "etc/drlink/config.json")
 
 
-def _menu(plane, io, title, entries, *, lines=()) -> int:
-    """A menu that stays open. An action that is cancelled returns to it."""
+def _menu(plane, io, title, entries, *, lines=(), once=False) -> int:
+    """A menu that stays open. An action that is cancelled returns to it; ``once`` ends it with an action that was done."""
     while True:
         settle(io)
         _emit(io, "")
@@ -58,6 +58,8 @@ def _menu(plane, io, title, entries, *, lines=()) -> int:
         before_settings = publishing_state(plane)
         try:
             rewindable(io, action, separate=True)
+            if once:
+                return 0
         except WizardCancelled:
             after_settings = publishing_state(plane)
             changed = ["%s: %s" % (label, after_settings[key]) for key, label in
@@ -1645,14 +1647,47 @@ def _move_to_port(plane, io, client, item, shown) -> None:
         _sync_web(plane)
 
 
+BEGIN_MOVE = "Move a web service from its Port to a hostname"
+
+
+def _finish_label(services) -> str:
+    return "Finish or cancel the move of %s" % ", ".join(s["name"] for s in services)
+
+
+def _move_label(plane, client) -> str:
+    """A move that was begun is offered by name until it is decided; a finished one never again."""
+    begun = [s for s in _services(plane, client) if s["move"]]
+    return _finish_label(begun) if begun else BEGIN_MOVE
+
+
 def _move_service(plane, io, client) -> None:
     """From a Port to a hostname. Both answer until the hostname is proven and the operator finishes."""
     import drlink_web_check
     import drlink_web_names as names
     import drlink_web_publication as web
     from drlink_v24_cli import _sync_web
-    item = _pick_service(io, [s for s in _services(plane, client) if not s["fqdn"] and (
-        s["move"] or s["row"]["object_type"] == "tcp" and s["row"]["object_application"] in ("http", "https"))], "Which web service with a Port?")
+    every = _services(plane, client)
+    begun = [s for s in every if s["move"]]
+    movable = [s for s in every if not s["fqdn"] and not s["move"] and s["row"]["object_type"] == "tcp"
+               and s["row"]["object_application"] in ("http", "https")]
+    if not begun and not movable:
+        _emit(io, "Nothing to move.")
+        for s in every:
+            _emit(io, "  %-16s %s \u2014 %s" % (s["name"], s["endpoint"], "published by hostname already; it has no Port" if s["fqdn"] else
+                                            "not a web service, so it keeps its Port"))
+        return
+    if begun and movable:
+        another = "Move another web service from its Port to a hostname"
+        if _ask_choice(io, "Moves", [_finish_label(begun), another]) == another:
+            begun = []
+    if begun:
+        item = begun[0] if len(begun) == 1 else _pick_service(io, begun, "Which unfinished move?")
+    else:
+        item = _pick_service(io, movable, "Which web service with a Port?")
+    if item["move"] and item["move"]["state"] == "FINISHING":
+        _emit(io, "%s: the move to %s is decided. The Agent is releasing the other address; there is nothing left to do here." % (
+            item["name"], web.move_url(item["move"])))
+        return
     if item["move"]:
         # What the questions are about. Nothing is done when somebody else changed it meanwhile.
         shown = {"id": item["row"]["id"], "to": item["move"].get("to", "hostname"), "state": item["move"]["state"],
@@ -1709,7 +1744,7 @@ def _move_service(plane, io, client) -> None:
     result = web.start_move(plane, client["id"], item["name"], hostname=service.get("asked_hostname") or "auto",
                             origin={k: service[k] for k in ("origin_trust_ref", "origin_tls_name") if service.get(k)})
     _emit(io, "%s is now also published as https://%s. Port %s keeps working." % (result["name"], result["hostname"], result["port"]))
-    _emit(io, "Open the hostname once from outside, then choose this entry again to finish or cancel.")
+    _emit(io, "Open the hostname once from outside. Then finish or cancel the move in this menu: %s" % _finish_label([item]))
     _sync_web(plane)
 
 
@@ -1791,7 +1826,7 @@ def _groups_menu(plane, io, client) -> int:
         settle(io)
         _group_tool(plane, "remove-member", client["id"], mine[choice])
         _emit(io, "%s is no longer in group %s." % (label, choice))
-    return _menu(plane, io, "Groups of %s" % label, [("Add to a group", add), ("Take out of a group", remove)],
+    return _menu(plane, io, "Groups of %s" % label, [("Add to a group", add), ("Take out of a group", remove)], once=True,
                  lines=lambda: ["Groups: %s" % (", ".join(_host_groups(plane, client).values()) or "none")])
 
 
@@ -1805,6 +1840,7 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
     from drlink_web_publication import move_url
 
     chosen = {}
+    import drlink_execution_accounts as accounts
 
     def run(io):
         name = host
@@ -1819,11 +1855,12 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
         def lines():
             current = plane.require_client(client["id"])
             found = ["Managed Host: %s (%s)" % (current["label"] or current["id"], plane.managed_host_connectivity(current)),
-                     "Groups      : %s" % (", ".join(_host_groups(plane, current).values()) or "none"), "Remote Services:"]
+                     "Groups      : %s" % (", ".join(_host_groups(plane, current).values()) or "none"),
+                     "AI execution: %s" % accounts.short_state(plane, current), "Remote Services:"]
             for item in _services(plane, current):
                 found.append("  %-16s %s \u2014 %s%s" % (item["name"], item["endpoint"], item["status"],
                                                       ", also %s (move not finished)" % move_url(item["move"]) if item["move"] else ""))
-            return found + (["  none"] if len(found) == 3 else [])
+            return found + (["  none"] if len(found) == 4 else [])
 
         def details(io):
             from drlink_v24_cli import handle_show
@@ -1834,13 +1871,14 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
             settle(io)
             if handle_unset(plane, ["managed-host", client["id"]]) == 0:
                 raise _Retired()
-        return _menu(plane, io, "Manage %s" % (client["label"] or client["id"]), [
+        return _menu(plane, io, "Manage %s" % (client["label"] or client["id"]), lambda: [
             ("Add a Remote Service", lambda io: _add_service(plane, io, client, chosen)),
             ("Change a Remote Service", lambda io: _change_service(plane, io, client)),
             (HOST_ACCESS, lambda io: _host_access_menu(plane, io, client)),
-            ("Move a web service from its Port to a hostname, or finish or cancel a move", lambda io: _move_service(plane, io, client)),
+            (_move_label(plane, client), lambda io: _move_service(plane, io, client)),
             ("Delete a Remote Service", lambda io: _delete_service(plane, io, client)),
             ("Groups", lambda io: _groups_menu(plane, io, client)),
+            (accounts.MENU, lambda io: accounts.menu(plane, io, client)),
             ("Show details and AI Access readiness", details),
             ("Retire this Managed Host", retire)], lines=lines)
     try:

@@ -619,6 +619,8 @@ def _prepare_withdrawn_execution_payload(extracted: Path, directory: Path, gener
                 "ai_execution_enrollment=NULL,ai_execution_worker=NULL,ai_execution_epoch=ai_execution_epoch+1 "
                 "WHERE ai_executor_platform!='windows'")
             plane.conn.execute("UPDATE ai_execution_exceptions SET withdrawn_at=? WHERE withdrawn_at IS NULL",(stamp,))
+            plane.conn.execute("UPDATE ai_execution_policies SET policy_json=NULL,serial=serial+1,policy_id=lower(hex(randomblob(32))),"
+                "decided_by='recovery',decided_at=?",(stamp,))
             plane.conn.execute("UPDATE ai_jobs SET uei_lease_revoked=1,uei_lease_until=NULL,claim_token=NULL,attempt_id=NULL")
             plane.conn.execute("UPDATE managed_job_reservations SET terminal_state='RECOVERY_REQUIRED' WHERE terminal_state IS NULL")
         # No WAL sidecar is ever relied on by the existing atomic copy.

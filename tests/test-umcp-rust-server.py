@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import platform
 import pwd
 import re
 import socket
@@ -304,10 +305,9 @@ class RustNativeMcpE2E(unittest.TestCase):
     def test_a_changed_public_address_reaches_every_oauth_answer(self):
         """The service kept the address of its start. After "MCP public address" was set to another
         name, the metadata named the new one and the 401 challenge the old one, so no client could sign in."""
-        binary = Path(os.environ.get(
-            "DRLINK_MCP_SERVER_BINARY",
-            str(ROOT / "native/drlink-mcp-server/target/release/drlink-mcp-server"),
-        ))
+        built = ROOT / "native/drlink-mcp-server/target/release/drlink-mcp-server"
+        shipped = ROOT / ("lib/native/%s-unknown-linux-gnu/drlink-mcp-server" % platform.machine())
+        binary = Path(os.environ.get("DRLINK_MCP_SERVER_BINARY") or (built if built.is_file() else shipped))
         self.assertTrue(binary.is_file(), "build the pinned Rust server before this test")
         with tempfile.TemporaryDirectory(prefix="drlink-umcp-address-") as directory:
             address = Path(directory) / "address"

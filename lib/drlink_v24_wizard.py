@@ -1570,26 +1570,43 @@ def _expiry_applies(mode) -> bool:
     return str(mode or "").lower() != "blacklist"
 
 
-def _ask_expires(io: WizardIO, *, previous: str = "") -> str:
-    """Optional Expires field: Enter keeps the stored value ("" is returned)."""
+EXPIRY_CHOICES = (("Permanent (no end)", "never"), ("1 hour", "1h"), ("24 hours", "24h"), ("7 days", "7d"))
+
+
+def _ask_expires(io: WizardIO, *, previous: str = "", stored: Optional[str] = None, existing: bool = False) -> str:
+    """How long a Rule is valid: every new and every changed Rule says so, and nothing is assumed.
+
+    "" keeps what is stored. ``previous`` is the choice made earlier in the same Wizard, ``stored`` the
+    end of an ``existing`` Rule.
+    """
     import drlink_rule_expiry as rx
 
+    options = dict(EXPIRY_CHOICES)
+    other = "Another time"
+    default = None
+    if existing:
+        keep = "Keep the present setting: %s" % ("expires " + rx.format_expiry(stored) if stored else "permanent")
+        options = {keep: "", **options}
+        default = keep
+    if previous:
+        default = next((label for label, value in options.items() if value == previous), None)
+        if default is None:
+            default = "%s (chosen before)" % previous
+            options[default] = previous
+    choice = _ask_choice(io, "How long is this Rule valid?", list(options) + [other], default=default, aliases={
+        **{value: label for label, value in options.items() if value}, "permanent": EXPIRY_CHOICES[0][0]})
+    if choice != other:
+        return options[choice]
+
     def validate(raw: str) -> Optional[str]:
-        if not raw:
-            return None
         try:
             rx.parse_expires(raw)
         except ValueError as exc:
             return str(exc)
         return None
 
-    return _ask_text(
-        io,
-        "Expires (Enter keeps the current value; 24h, an RFC3339 time with offset, or never)",
-        default=previous,
-        validate=validate,
-        help_text="Optional. Expiry stops NEW access only; admitted sessions and jobs are not ended.",
-    )
+    return _ask_text(io, "Valid for or until (such as 90m, 3d, or 2027-01-31T18:00:00+09:00)", validate=validate,
+                     help_text="The end stops NEW access only; admitted sessions and jobs are not ended.")
 
 
 def _expiry_after_choice(stored, choice: str):
@@ -1626,7 +1643,6 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
         before=_access_rule_before(plane, existing, pol["mode"]) if existing else {},
     )
     title = "Remote Access" if plane_key == "remote" else "Internet Access"
-    reedit = False
     expires_choice = ""
     try:
         while True:
@@ -1658,10 +1674,8 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
                 )
                 service = _select_service(io, plane, session, default=present.get("Service"))
             enabled = _ask_yes_no(io, "Enabled", default=_enabled_default(session, existing))
-            # Expiry is an optional field of the Edit path (UX-06): shown when the Rule already
-            # has an expiry or the operator came back through Edit; a plain create is unchanged.
-            if _expiry_applies(mode) and (reedit or _row_expires(existing) is not None):
-                expires_choice = _ask_expires(io, previous=expires_choice)
+            if _expiry_applies(mode):
+                expires_choice = _ask_expires(io, previous=expires_choice, stored=_row_expires(existing), existing=bool(existing))
             session.draft = {
                 "Source": source,
                 "Destination": destination,
@@ -1707,7 +1721,6 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
                 sys.stdout.write(_cancel_message())
                 return 0
             if action == "edit":
-                reedit = True
                 continue
 
             def apply_fn():
@@ -1849,21 +1862,15 @@ def _external_ai_connection(plane, name, io, provider, *, offer_rule=True):
 
 
 def _local_execution_store(role, root=None):
-    """(load, persist, error) of the installed role; an Agent ships no Server modules."""
+    """(load, persist, error) of the installed role. This Server approves its own accounts; those of a
+    Managed Host are approved with ``set managed-host`` and only shown on the host."""
     if role=="server":
         from frp_server_config import load_server_execution_record,persist_server_execution_approval,ConfigError
         return load_server_execution_record,persist_server_execution_approval,ConfigError
     if role=="agent":
-        from drlink_v24_runtime import agent_enrollment_token,load_agent_execution_record,persist_approved_agent_execution
-        from drlink_mcp_full_control import approve_execution_profile
-        try:reviewed=agent_enrollment_token(root)   # the enrollment that the questions are about
-        except (ControlPlaneError,OSError,ValueError):reviewed=""   # matches none: it can be shown, never saved
-        def persist(root,*,expected_generation,default,accounts,reviewed_profile):
-            profile=None if accounts is None else approve_execution_profile(default,accounts)
-            if profile is not None and (profile["accounts"]!=reviewed_profile["accounts"]
-                    or profile["default"]!=reviewed_profile["default"]):
-                raise ControlPlaneError("Local identity changed after review. No changes were applied.")
-            persist_approved_agent_execution(root,profile,expected_generation=expected_generation,expected_enrollment=reviewed)
+        from drlink_v24_runtime import load_agent_execution_record
+        def persist(*_args,**_kwargs):   # only a decision of the Server is stored on an Agent
+            raise ControlPlaneError("Accounts for AI commands are approved on the Server: sudo drlink set managed-host")
         return load_agent_execution_record,persist,ControlPlaneError
     raise ControlPlaneError("Local execution setup requires one installed Server or Agent role")
 
@@ -1880,7 +1887,7 @@ def _local_execution_record(plane):
 def _emit_execution_account_roles(io):
     """Keep the three different accounts distinct on every execution screen."""
     _emit(io,"Installer account: ran the installer; it only installs and never grants execution.")
-    _emit(io,"Host-approved accounts: chosen on this host by its administrator; the only accounts it can launch.")
+    _emit(io,"Approved accounts: chosen on the DRLink Server, for itself here and for each Managed Host; the only accounts a host can launch.")
     _emit(io,"AI Access allowed accounts: chosen per AI Identity in its Rule; a job needs an account in both lists.")
     _emit(io,"Default is a normal account; root only when both lists name it, in a separate job. DRLink never escalates or retries as another account.")
 
@@ -1955,7 +1962,7 @@ def _home_settings(user):
     return user.pw_name,{user.pw_name:{"administrative":False,"roots":[user.pw_dir],"cwd":user.pw_dir}}
 
 
-def _choose_execution_settings(io, old, *, installing=False, refused=()):
+def _choose_execution_settings(io, old, *, refused=()):
     """(default, accounts), "withdraw", or None to leave everything as it is."""
     me=_calling_account()
     others=[user for user in _login_accounts() if me is None or user.pw_name!=me.pw_name]
@@ -2016,18 +2023,17 @@ def _local_execution_review(plane,io,action):
     generation=current["generation"] if current else None
     old=current["profile"] if current else None
     refused=approved_accounts(old)[1] if old else {}
-    if action=="install" and old and not refused:
-        return 0
+    if role=="agent":
+        return _agent_execution(plane,io,action,current,old,refused)
     _emit(io,"Local execution identity \u2014 "+v24.role_label(role))
-    _emit(io,"This approval is for this host only. " + ("Every Managed Host has its own: sudo drlink system execution there."
-        if role=="server" else "The Server has one of its own for commands on the Server itself."))
+    _emit(io,"This approval is for commands on this Server only. Accounts of a Managed Host are approved with: sudo drlink set managed-host")
     if action in ("status","configure"):
         _emit_execution_account_roles(io)
     _show_execution_approval(io,current,old,refused)
     if action=="status":
         _emit(io,"Stored approval only; live OS execution: NOT TESTED")
         return 0
-    chosen="withdraw" if action=="withdraw" else _choose_execution_settings(io,old,installing=action=="install",refused=refused)
+    chosen="withdraw" if action=="withdraw" else _choose_execution_settings(io,old,refused=refused)
     if chosen is None:
         _emit(io,"The present approval stays. No changes were applied." if old else
               "Nothing was approved. AI commands are refused on this host until you run: sudo drlink system execution")
@@ -2052,16 +2058,53 @@ def _local_execution_review(plane,io,action):
         _emit(io,"AI commands and file operations are refused on this host now. Approve again: sudo drlink system execution")
         return 0
     _emit(io,"AI Access remains separate. Live OS execution: NOT TESTED.")
-    _emit(io,"Next%s: sudo drlink set ai-access" % ("" if role=="server" else ", on the DRLink Server"))
+    _emit(io,"Next: sudo drlink set ai-access")
+    return 0
+
+
+def _agent_execution(plane,io,action,current,old,refused):
+    """``system execution`` on a Managed Host: what the Server approved for it, and the stop that only this host can set."""
+    from drlink_v24_runtime import execution_policy_receipt,set_execution_block
+    receipt=execution_policy_receipt(plane.root)
+    _emit(io,"AI execution on this host \u2014 "+v24.role_label("agent"))
+    _emit(io,"The accounts that AI commands may use here are approved on the DRLink Server: sudo drlink set managed-host")
+    _emit(io,"An administrator of this host can stop AI commands at any time, and only here that can be lifted again.")
+    if action=="status":
+        _emit_execution_account_roles(io)
+    _show_execution_approval(io,current,old,refused)
+    _emit(io,"Blocked on this host: "+("YES" if receipt["blocked"] else "no"))
+    if receipt["state"]=="refused":
+        _emit(io,"The last approval of the Server could not be carried out: "+receipt["reason"])
+    elif old and not receipt["serial"]:
+        _emit(io,"This approval was made on this host before the Server managed it. It goes on until the Server decides.")
+    if action=="status":
+        _emit(io,"Stored approval only; live OS execution: NOT TESTED")
+        return 0
+    if receipt["blocked"]:
+        if action=="withdraw":
+            _emit(io,"AI commands are blocked on this host already. Lift it: sudo drlink system execution configure")
+            return 0
+        if not _ask_yes_no(io,"Lift the block? What the Server approved, now or later, applies here again",default=False):
+            raise WizardCancelled()
+        settle(io)
+        set_execution_block(False,plane.root)
+        _emit(io,"The block is lifted. The present decision of the Server applies within a minute.")
+        return 0
+    if action!="withdraw" and not old:
+        _emit(io,"Nothing is approved for this host now. Approve an account on the Server: sudo drlink set managed-host")
+        return 0
+    if not _ask_yes_no(io,"Stop AI commands on this host now? Running ones end, and the Server cannot approve them again until you lift it",default=False):
+        raise WizardCancelled()
+    settle(io)
+    set_execution_block(True,plane.root)
+    _emit(io,"AI commands and file operations are refused on this host now. Lift it: sudo drlink system execution configure")
     return 0
 
 
 def run_local_execution_setup(plane,action=None,io=None):
     """``system execution``: ``None`` is the Wizard at a terminal and the status everywhere else."""
-    if action not in (None,"status","configure","withdraw","install"):
+    if action not in (None,"status","configure","withdraw"):
         raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
-    if action is None and os.environ.get("DRLINK_EXECUTION_STEP")=="install":
-        action="install"     # the last step of an installation
     asked=action or "wizard"
     if action is None and io is None and not wizard_available():
         asked="status"
@@ -2077,8 +2120,6 @@ def run_local_execution_setup(plane,action=None,io=None):
         return rewindable(io,lambda io:_local_execution_review(plane,io,asked))
     except WizardCancelled:
         _emit(io,_cancel_message())
-        if action=="install":
-            _emit(io,"AI commands are refused on this host until you run: sudo drlink system execution")
         return 0
 
 
@@ -2107,7 +2148,7 @@ def run_execution_exception(plane, words, io=None):
     """``system execution exception [status | approve HOST | withdraw HOST]`` on the Server."""
     import drlink_execution_exceptions as exceptions
     if v24.detect_cli_role(plane.root) == "agent":
-        raise ControlPlaneError("Exceptions are approved on the Server. On this host use: sudo drlink system execution configure")
+        raise ControlPlaneError("Exceptions are approved on the Server, and so are accounts: sudo drlink set managed-host")
     if words in ([], ["status"]):
         sys.stdout.write(exceptions.format_review(exceptions.review(plane.conn)))
         return 0

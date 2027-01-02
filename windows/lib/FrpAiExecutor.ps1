@@ -173,23 +173,6 @@ function Get-FrpAiExecutorStatusText {
     return 'Disabled (explicit protected local opt-in required)'
 }
 
-# "system execution": the approval of this host. The lifecycle worker runs as SYSTEM
-# and has no other account to offer, so the operator reads that before saying yes.
-function Show-FrpAiExecution {
-    $approved = Get-FrpAiExecutorProfile -ForStatus
-    Write-Host 'AI execution on this Agent Host'
-    Write-Host '==============================='
-    Write-Host ''
-    Write-Host ('Status   : {0}' -f (Get-FrpAiExecutorStatusText))
-    if ($approved) {
-        Write-Host ('Account  : {0}' -f $(if ($approved.AccountSid -eq 'S-1-5-18') { 'SYSTEM (S-1-5-18)' } else { $approved.AccountSid }))
-        Write-Host ('Commands : {0}' -f $(if ($approved.AllowCommandExec) { 'approved' } else { 'not approved' }))
-        Write-Host ('Folders  : {0}' -f $(if ($approved.Patterns.Count) { (@($approved.Patterns | ForEach-Object { $_.Substring(0, $_.Length - 3) }) -join ', ') } else { 'none' }))
-    }
-    Write-Host ''
-    Write-Host 'This is the stored approval, not a live test. The Server also needs an AI Access Rule.'
-}
-
 function Resolve-FrpAiFolder {
     <#
     .SYNOPSIS
@@ -210,60 +193,207 @@ function Resolve-FrpAiFolder {
     return $current.FullName.Replace('\', '/')
 }
 
-function Set-FrpAiExecution {
-    if ([Console]::IsInputRedirected) {
-        Write-Host 'ERROR: the approval of AI execution needs an interactive terminal. No changes were applied.'
-        return 1
-    }
-    if (-not (Test-FrpExecutionTreeAcl)) { Write-Host ('ERROR: {0}. No changes were applied.' -f (Get-FrpAiExecutorStatusText)); return 1 }
-    Write-Host 'AI operations on this host run as SYSTEM, the account of the Agent. It can read and change everything here.'
-    Write-Host ''
-    $roots = @()
-    foreach ($entry in ([string](Read-Host 'Folders for file operations, separated by ; (empty: none)')).Split(';')) {
-        if (-not $entry.Trim()) { continue }
-        $path = ConvertTo-FrpAiWindowsPath $entry.Trim().TrimEnd([char]92, [char]47)
-        if ($entry.Trim() -match '^[A-Za-z]:[\\/]?$') { $path = $entry.Trim().Substring(0, 1).ToUpperInvariant() + ':/' }
-        try { $path = Resolve-FrpAiFolder $path } catch {
-            Write-Host ('ERROR: {0}: {1} No changes were applied.' -f $entry.Trim(), $_.Exception.Message)
-            return 1
-        }
-        $roots += $path
-    }
-    $commands = ([string](Read-Host 'Also run commands as SYSTEM? [y/N]')).Trim() -ieq 'y'
-    if (-not $roots -and -not $commands) { Write-Host 'Nothing was selected. No changes were applied.'; return 1 }
-    Write-Host ''
-    Write-Host ('Commands : {0}' -f $(if ($commands) { 'any command, as SYSTEM' } else { 'no' }))
-    Write-Host ('Folders  : {0}' -f $(if ($roots) { $roots -join ', ' } else { 'none' }))
-    if (-not (Confirm-FrpV24Destructive 'Approve this for AI identities that an AI Access Rule of the Server permits?')) {
-        Write-Host 'Cancelled. No changes were applied.'
-        return 1
-    }
-    $path = Get-FrpAiExecutorProfilePath
-    $new = $path + '.' + [guid]::NewGuid().ToString('N')
+# Which accounts AI operations may use on this host is decided on the DRLink Server. The lifecycle worker
+# takes a decision only from the signed answer to its own heartbeat, checks that it was made for this host,
+# this enrollment and after every decision it knows, and then writes the protected profile above, which is
+# what every job is checked against. An administrator of this host can always stop AI operations here;
+# only one of this host lifts that. The worker runs as SYSTEM and has no other account to offer.
+function Get-FrpExecutionReceiptPath { Join-Path (Get-FrpStateDir) 'ai-execution-policy.json' }
+
+function Get-FrpExecutionEnrollment {
+    $pem = ([string](Get-FrpPublicKeyPem -PrivatePem (Read-FrpIdentityKey))).Replace("`r`n", "`n").Trim() + "`n"
+    return (Get-FrpSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes($pem)))
+}
+
+function Read-FrpExecutionReceipt {
+    <#
+    .SYNOPSIS
+      The last decision of the Server that this host knows, and whether AI operations are blocked here.
+      A record of an earlier enrollment says nothing about this one, except that a block goes on.
+    #>
+    $none = [pscustomobject]@{ enrollment=''; serial=[long]0; id=''; state='none'; reason=''; blocked=$false }
+    $path = Get-FrpExecutionReceiptPath
+    if (-not (Test-Path -LiteralPath $path)) { return $none }
+    if (-not (Test-FrpAiProfileAcl $path)) { throw 'ERROR: other accounts can change the record of the AI execution decisions' }
+    $stored = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($stored.blocked -isnot [bool] -or [string]$stored.serial -notmatch '^[0-9]{1,18}$') { throw 'ERROR: the record of the AI execution decisions cannot be read' }
+    if ([string]$stored.enrollment -cne (Get-FrpExecutionEnrollment)) { $none.blocked = $stored.blocked; return $none }
+    return [pscustomobject]@{ enrollment=[string]$stored.enrollment; serial=[long]$stored.serial; id=[string]$stored.id
+        state=[string]$stored.state; reason=[string]$stored.reason; blocked=$stored.blocked }
+}
+
+function Save-FrpProtectedJson {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Object)
+    $new = $Path + '.' + [guid]::NewGuid().ToString('N')
     try {
         New-Item -ItemType File -Path $new -Force | Out-Null
         Restrict-FrpFileAcl -Path $new
-        [IO.File]::WriteAllText($new, (ConvertTo-Json -Compress -InputObject ([ordered]@{
-            enabled = $true; account_sid = 'S-1-5-18'; allowed_roots = @($roots); allow_command_exec = $commands })))
-        Move-FrpFileIntoPlace -Source $new -Destination $path
+        [IO.File]::WriteAllText($new, (ConvertTo-Json -Compress -Depth 6 -InputObject $Object))
+        Move-FrpFileIntoPlace -Source $new -Destination $Path
     } finally { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
-    if (-not (Get-FrpAiExecutorProfile -ForStatus)) {
-        Remove-Item -LiteralPath $path -Force
-        Write-Host 'ERROR: other accounts can change the Agent folders, so an approval cannot be kept safe. Nothing is approved.'
+}
+
+function Save-FrpExecutionReceipt {
+    param([Parameter(Mandatory = $true)]$Receipt)
+    Save-FrpProtectedJson -Path (Get-FrpExecutionReceiptPath) -Object ([ordered]@{
+        enrollment = [string]$Receipt.enrollment; serial = [long]$Receipt.serial; id = [string]$Receipt.id
+        state = [string]$Receipt.state; reason = [string]$Receipt.reason; blocked = [bool]$Receipt.blocked })
+}
+
+function Get-FrpExecutionGeneration {
+    <# Which approval this host runs with: the decision it came from, or a digest of one that was made here. #>
+    $path = Get-FrpAiExecutorProfilePath
+    if (-not (Get-FrpAiExecutorProfile -ForStatus)) { return $null }
+    $stored = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ([string]$stored.policy_id -cmatch '^[0-9a-f]{64}$') { return [string]$stored.policy_id }
+    return ([string](Get-FrpSha256HexOfFile -Path $path)).ToLowerInvariant()
+}
+
+function Get-FrpExecutionReport {
+    <# What the Server tells its operator about AI execution here; nothing when it cannot be read. #>
+    try {
+        $receipt = Read-FrpExecutionReceipt
+        $generation = Get-FrpExecutionGeneration
+        $approved = Get-FrpAiExecutorProfile -ForStatus
+        $managed = [ordered]@{ version = 1; accounts = @(); blocked = $receipt.blocked; generation = $generation; policy = $null }
+        if ($receipt.serial -gt 0) {
+            $managed.policy = [ordered]@{ serial = $receipt.serial; id = $receipt.id; state = $receipt.state; reason = $receipt.reason }
+        }
+        if ($approved) {
+            $managed.scope = [ordered]@{ commands = $approved.AllowCommandExec
+                roots = @($approved.Patterns | ForEach-Object { $_.Substring(0, $_.Length - 3) }) }
+        }
+        return [ordered]@{ state = $(if ($approved) { 'approved' } else { 'none' }); refused = @{}; managed = $managed }
+    } catch { return $null }
+}
+
+function Remove-FrpAiExecutorProfile { Remove-Item -LiteralPath (Get-FrpAiExecutorProfilePath) -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath (Get-FrpAiExecutorProfilePath)) { throw 'ERROR: the approval of this host could not be removed' } }
+
+function Invoke-FrpExecutionPolicy {
+    <#
+    .SYNOPSIS
+      Carries out one decision of the Server and returns the receipt. One that is not for this host, or
+      that a later one has replaced, throws and changes nothing.
+    #>
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Policy)
+    $fields = @($Policy.Keys | Sort-Object)
+    if (($fields -join ',') -cne 'enrollment,host,id,policy,serial,version' -or [string]$Policy['version'] -cne '1' -or
+        [string]$Policy['serial'] -cnotmatch '^[1-9][0-9]{0,17}$' -or [string]$Policy['id'] -cnotmatch '^[0-9a-f]{64}$' -or
+        [string]$Policy['enrollment'] -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'The Server sent a decision about AI execution in an unknown form'
+    }
+    $serial = [long]$Policy['serial']
+    if ([string]$Policy['host'] -cne [string](Read-FrpClientState).machine_id) { throw 'The Server sent a decision that was made for another host' }
+    $enrollment = Get-FrpExecutionEnrollment
+    if ([string]$Policy['enrollment'] -cne $enrollment) { throw 'The Server sent a decision that was made for an earlier enrollment of this host' }
+    $receipt = Read-FrpExecutionReceipt
+    if ($serial -lt $receipt.serial -or ($serial -eq $receipt.serial -and [string]$Policy['id'] -cne $receipt.id)) {
+        throw 'The Server sent a decision that a later one has replaced'
+    }
+    $receipt.enrollment = $enrollment
+    $receipt.serial = $serial
+    $receipt.id = [string]$Policy['id']
+    $receipt.reason = ''
+    $wanted = $Policy['policy']
+    if ($receipt.blocked) {
+        Remove-FrpAiExecutorProfile
+        $receipt.state = 'blocked'
+        $receipt.reason = 'blocked by an administrator of this host'
+    } elseif ($null -eq $wanted) {
+        Remove-FrpAiExecutorProfile
+        $receipt.state = 'withdrawn'
+    } else {
+        try {
+            $spec = $(if ($wanted -is [System.Collections.IDictionary] -and $wanted['accounts'] -is [System.Collections.IDictionary] -and
+                @($wanted['accounts'].Keys).Count -eq 1) { $wanted['accounts']['SYSTEM'] })
+            if ($spec -isnot [System.Collections.IDictionary] -or [string]$wanted['default'] -cne 'SYSTEM' -or $spec['commands'] -isnot [bool]) {
+                throw 'The Server sent a decision about AI execution in an unknown form'
+            }
+            if ($spec['administrative'] -isnot [bool] -or -not $spec['administrative']) { throw 'SYSTEM is an administrator and was not approved as one' }
+            $roots = @()
+            foreach ($entry in @($spec['roots'])) {
+                try { $roots += (Resolve-FrpAiFolder (ConvertTo-FrpAiWindowsPath ([string]$entry))) } catch { throw ('{0}: {1}' -f $entry, $_.Exception.Message) }
+            }
+            if (-not $roots -and -not $spec['commands']) { throw 'The decision approves nothing' }
+            if ((Get-FrpExecutionGeneration) -cne $receipt.id) {
+                Save-FrpProtectedJson -Path (Get-FrpAiExecutorProfilePath) -Object ([ordered]@{
+                    enabled = $true; account_sid = 'S-1-5-18'; allowed_roots = @($roots); allow_command_exec = [bool]$spec['commands']; policy_id = $receipt.id })
+            }
+            if (-not (Get-FrpAiExecutorProfile -ForStatus)) { throw 'Other accounts can change the folders of the Agent, so an approval cannot be kept safe' }
+            $receipt.state = 'applied'
+        } catch {
+            # A later decision replaces the earlier one also when it cannot be carried out.
+            Remove-FrpAiExecutorProfile
+            $receipt.state = 'refused'
+            $text = [string]$_.Exception.Message
+            $receipt.reason = $text.Substring(0, [Math]::Min(300, $text.Length))
+        }
+    }
+    Save-FrpExecutionReceipt $receipt
+    return $receipt
+}
+
+function Show-FrpAiExecution {
+    $approved = Get-FrpAiExecutorProfile -ForStatus
+    $receipt = Read-FrpExecutionReceipt
+    Write-Host 'AI execution on this Agent Host'
+    Write-Host '==============================='
+    Write-Host ''
+    Write-Host ('Status   : {0}' -f $(if ($receipt.blocked) { 'Blocked on this host by its administrator' } else { Get-FrpAiExecutorStatusText }))
+    if ($approved) {
+        Write-Host ('Account  : {0}' -f $(if ($approved.AccountSid -eq 'S-1-5-18') { 'SYSTEM (S-1-5-18)' } else { $approved.AccountSid }))
+        Write-Host ('Commands : {0}' -f $(if ($approved.AllowCommandExec) { 'approved' } else { 'not approved' }))
+        Write-Host ('Folders  : {0}' -f $(if ($approved.Patterns.Count) { (@($approved.Patterns | ForEach-Object { $_.Substring(0, $_.Length - 3) }) -join ', ') } else { 'none' }))
+        if ($receipt.serial -eq 0) { Write-Host 'This approval was made on this host before the Server managed it. It goes on until the Server decides.' }
+    }
+    if ($receipt.state -eq 'refused') { Write-Host ('The last approval of the Server could not be carried out: {0}' -f $receipt.reason) }
+    Write-Host ''
+    Write-Host 'It is approved on the DRLink Server: sudo drlink set managed-host'
+    Write-Host 'This is the stored approval, not a live test. The Server also needs an AI Access Rule.'
+}
+
+function Set-FrpExecutionBlock {
+    param([Parameter(Mandatory = $true)][bool]$Blocked)
+    $receipt = Read-FrpExecutionReceipt
+    if (-not $receipt.enrollment) { $receipt.enrollment = Get-FrpExecutionEnrollment }
+    $receipt.blocked = $Blocked
+    $receipt.state = $(if ($Blocked) { 'blocked' } else { 'none' })
+    $receipt.reason = ''
+    Save-FrpExecutionReceipt $receipt     # first: nothing brings the approval back from here on
+    if ($Blocked) { Remove-FrpAiExecutorProfile }
+}
+
+function Set-FrpAiExecution {
+    <# "system execution configure": only the block of this host is decided here. #>
+    if (-not (Test-FrpExecutionTreeAcl)) { Write-Host ('ERROR: {0}. No changes were applied.' -f (Get-FrpAiExecutorStatusText)); return 1 }
+    if (-not (Test-FrpIsEnrolled)) { Write-Host 'ERROR: this host is not enrolled. No changes were applied.'; return 1 }
+    if (-not (Read-FrpExecutionReceipt).blocked) {
+        Show-FrpAiExecution
+        return 0
+    }
+    if ([Console]::IsInputRedirected) {
+        Write-Host 'ERROR: lifting the block needs an interactive terminal. No changes were applied.'
         return 1
     }
-    Write-Host 'Approved. Next, on the DRLink Server: sudo drlink set ai-access'
+    if (-not (Confirm-FrpV24Destructive 'Lift the block? What the Server approved, now or later, applies here again.')) {
+        Write-Host 'Cancelled. No changes were applied.'
+        return 1
+    }
+    Set-FrpExecutionBlock -Blocked $false
+    Write-Host 'The block is lifted. The present decision of the Server applies within a minute.'
     return 0
 }
 
 function Clear-FrpAiExecution {
-    if (-not (Test-Path -LiteralPath (Get-FrpAiExecutorProfilePath))) { Write-Host 'Nothing is approved on this host.'; return 0 }
-    if (-not (Confirm-FrpV24Destructive 'Withdraw the approval? AI commands and file operations are then refused on this host.')) {
+    if (-not (Test-FrpIsEnrolled)) { Write-Host 'ERROR: this host is not enrolled. No changes were applied.'; return 1 }
+    if ((Read-FrpExecutionReceipt).blocked) { Write-Host 'AI commands are blocked on this host already. Lift it: drlink system execution configure'; return 0 }
+    if (-not (Confirm-FrpV24Destructive 'Stop AI commands on this host now? The Server cannot approve them again until you lift it.')) {
         Write-Host 'Cancelled. No changes were applied.'
         return 1
     }
-    Remove-Item -LiteralPath (Get-FrpAiExecutorProfilePath) -Force
-    Write-Host 'Withdrawn.'
+    Set-FrpExecutionBlock -Blocked $true
+    Write-Host 'AI commands and file operations are refused on this host now. Lift it: drlink system execution configure'
     return 0
 }
 
@@ -1340,7 +1470,7 @@ function Get-FrpNativeAiFailure {
     while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
     $message = [string]$inner.Message
     if ($message -match 'outside allowed scope') { return @{result='DENY';error='path is outside allowed scope'} }
-    if ($message -match 'not opted in') { return @{result='DENY';error='NOT_APPROVED: AI execution is not approved on this host. The owner runs: drlink system execution configure'} }
+    if ($message -match 'not opted in') { return @{result='DENY';error='NOT_APPROVED: AI execution is not approved on this host. It is approved on the DRLink Server: sudo drlink set managed-host. Shown on the host: drlink system execution'} }
     if ($message -match 'deadline expired') { return @{result='ERROR';error='EXPIRED: the time limit had passed before the operation could start'} }
     if ($message -match 'Payload too large') { return @{result='ERROR';error='TOO_LARGE: the content is over 1 MiB'} }
     if ($message -match 'cleanup incomplete') { return @{result='ERROR';error='CLEANUP: the command ran, but the end of its processes could not be confirmed'} }
@@ -1573,6 +1703,13 @@ function Invoke-FrpLifecycleWorkerCycle {
                 else { Invoke-FrpV24LifecycleSync -ForceReconcile:$forceReconcile }
             }
             Invoke-FrpWebHeartbeat -Heartbeat $heartbeat
+            # A fault in it never stops the services; it comes again with the next heartbeat.
+            if ($heartbeat -is [System.Collections.IDictionary] -and $heartbeat['execution_policy'] -is [System.Collections.IDictionary]) {
+                try {
+                    $null = Invoke-FrpExecutionPolicy -Policy $heartbeat['execution_policy']
+                    $null = Invoke-FrpAgentLifecycle -State 'connected'
+                } catch { $result.ExecutionPolicy = Get-FrpWorkerFailureClass $_ }
+            }
             $result.Lifecycle = if ($rc -eq 0) { 'SYNC_OK' } else { 'SYNC_FAILED' }
         } catch {
             $result.Lifecycle = Get-FrpWorkerFailureClass $_

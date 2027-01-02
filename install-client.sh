@@ -154,33 +154,15 @@ collect_services() {
   collect_services_interactive || return 1
 }
 
-# AI commands run as an account that the administrator of this host approves. That is a decision of
-# its own: an enrollment is complete without it, and nothing of the installation waits for the answer.
-# Only an installation that a person runs at a terminal with an Enrollment Code offers it, as before.
-# A Zero-Touch command never asks: its standard input is the script, and sudo-rs (Ubuntu 26.04)
-# leaves the processes below such a command stopped when they read from the terminal.
-frp_client_offers_execution() {
-  [[ "$OSTYPE" == linux* && "${FRP_SKIP_EXECUTION_SETUP:-}" != "1" && "${FRP_SKIP_SYSTEMD:-}" != "1" \
-     && -z "${FRP_CLIENT_TEST_ROOT:-}" ]] || return 1
-  ! frp_zero_touch_active && [[ -t 0 ]] && { : </dev/tty >/dev/tty; } 2>/dev/null
-}
-
-# Called after the installation has ended and its lock is free.
-offer_local_execution() {
-  local tool
-  tool="$(frp_client_path /usr/local/bin/drlink)"
-  [[ -x "$tool" ]] || return 0
-  DRLINK_EXECUTION_STEP=install "$tool" system execution </dev/tty >/dev/tty 2>&1 \
-    || echo "The approval for AI commands is not finished. Run: sudo drlink system execution"
-}
-
-# What is true now, from the same commands that an operator uses. Nothing here reads the terminal.
+# What is true now, from the same commands that an operator uses. Nothing here reads the terminal: a Zero-Touch
+# command has its script as standard input, and sudo-rs (Ubuntu 26.04) leaves the processes below such a command
+# stopped when they read from the terminal. So an installation never ends with a question.
 print_agent_state() {
-  local tool line="" approval="" accounts="" until=$((SECONDS + 30)) asks_next="${_DRLINK_EXECUTION_STEP_FOLLOWS:-}"
-  echo "Agent installation: Complete"
+  local tool line="" until=$((SECONDS + 30))
+  echo "Agent  : Installed"
   tool="$(frp_client_path /usr/local/bin/drlink)"
   if [[ "${FRP_SKIP_SYSTEMD:-}" == "1" || -n "${FRP_CLIENT_TEST_ROOT:-}" || ! -x "$tool" ]]; then
-    echo "Registration: Complete"
+    echo "Server : Registered"
     return 0
   fi
   # The services have just been started; the first contact takes a few seconds.
@@ -191,36 +173,20 @@ print_agent_state() {
     sleep 2
   done
   case "$line" in
-    Connected|"Management connected"*) echo "Registration: Connected" ;;
-    *) echo "Registration: Complete, not connected yet (${line:-no answer}). Check it: sudo drlink show status" ;;
+    Connected|"Management connected"*) echo "Server : Connected" ;;
+    *) echo "Server : Registered, not connected yet (${line:-no answer}). Check it: sudo drlink show status" ;;
   esac
-  if frp_is_darwin; then
-    echo "AI execution: Not available on macOS in this version"
-    return 0
-  fi
-  approval="$("$tool" system execution status </dev/null 2>/dev/null || true)"
-  accounts="$(sed -n 's/^Default: .*; Accounts: //p' <<<"$approval" | head -n 1)"
-  case "$(sed -n 's/^Current approval: //p' <<<"$approval" | head -n 1)" in
-    approved) echo "AI execution: Approved (${accounts})"; return 0 ;;
-    "approved, but refused now") echo "AI execution: Approved earlier (${accounts}), refused now because the account changed" ;;
-    withdrawn) echo "AI execution: Not approved (withdrawn)" ;;
-    "not configured") echo "AI execution: Not approved" ;;
-    *) echo "AI execution: Unknown. Check it: sudo drlink system execution status"; return 0 ;;
-  esac
-  [[ "$asks_next" != "1" ]] || return 0
-  echo
-  echo "To allow AI commands on this host:"
-  echo "  sudo drlink system execution"
 }
 
+# The end of an enrollment, guided or Zero-Touch: state, addresses, and how to stop or remove the Agent.
 print_complete() {
   local server="$1" services_json_file="$2" alias="${3:-}" meta_file="${4:-}"
-  if [[ -z "$alias" && -f "$services_json_file" ]]; then
-    alias="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(d.get("public_hostname","") if isinstance(d,dict) else "")' "$services_json_file" 2>/dev/null || true)"
-  fi
-  if frp_zero_touch_active || [[ "${FRP_ZERO_TOUCH_COMPLETE:-}" == "1" ]]; then
-    python3 - "$server" "$services_json_file" "$alias" "$meta_file" <<'PY'
-import json, sys
+  echo
+  echo "Data Relay Link Agent setup complete."
+  echo
+  print_agent_state
+  python3 - "$server" "$services_json_file" "$alias" "$meta_file" <<'PY'
+import ipaddress, json, sys
 from pathlib import Path
 server = sys.argv[1]
 web = []
@@ -230,221 +196,42 @@ raw = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
 alias = (sys.argv[3] or '').strip()
 if isinstance(raw, dict) and 'services' in raw:
     services = list((raw.get('services') or {}).values())
-    if not alias:
-        alias = str(raw.get('public_hostname') or '').strip()
+    alias = alias or str(raw.get('public_hostname') or '').strip()
 else:
     services = raw
-preferred = alias if alias and alias != server else ''
-def host_for_url(text):
-    text = str(text or '').strip()
-    if not text:
-        return text
-    if text.startswith('[') and text.endswith(']'):
-        return text
-    try:
-        import ipaddress
-        if isinstance(ipaddress.ip_address(text), ipaddress.IPv6Address):
-            return '[%s]' % text
-    except ValueError:
-        pass
-    return text
-print()
-print('Data Relay Link Agent setup complete.')
-print()
-if web and not services:
-    print('Enrollment finished. Review Remote Service status with:')
-    print('  sudo drlink show remote-services')
-elif not services:
-    print('Management identity enrolled (management-only mode).')
-    print('No Remote Services are configured and no public ports were allocated.')
-    print('Add a Remote Service later with: sudo drlink')
-else:
-    print('Enrollment finished. Review Remote Service status with:')
-    print('  sudo drlink show remote-services')
-print()
-for item in web:
-    if item.get('error'):
-        print('%s is not published: %s' % (item['name'], item['error']))
-        print('Continue on the Server: sudo drlink set managed-host')
-    else:
-        print('%s by hostname:' % item['name'])
-        print('  %s://%s' % (item['scheme'], item['hostname']))
-        print('  It answers as soon as DNS, the certificate and the application are ready.')
-        print('  State, on the Server: sudo drlink show managed-services')
-    print()
+host = alias or server
+literal = host
+try:
+    if isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address):
+        literal = '[%s]' % host
+except ValueError:
+    pass
+rows = []
 for item in services:
     if item.get('enabled', True) is False:
         continue
-    preset = item.get('preset') or 'custom'
-    remote_port = item.get('remote_port')
-    host = preferred or server
-    if preset == 'ssh':
-        user = '<username>'
-        print('SSH tunnel ready')
-        print()
-        print('Connect:')
-        if preferred:
-            print('  Preferred:')
-            print('    ssh -p %s %s@%s' % (remote_port, user, preferred))
-            print('  Fallback:')
-            print('    ssh -p %s %s@%s' % (remote_port, user, server))
-        else:
-            print('  ssh -p %s %s@%s' % (remote_port, user, server))
-        print()
-    elif preset == 'http':
-        print('Connect:')
-        if preferred:
-            print('  Preferred:')
-            print('    http://%s:%s' % (host_for_url(preferred), remote_port))
-            print('  Fallback:')
-            print('    http://%s:%s' % (host_for_url(server), remote_port))
-        else:
-            print('  http://%s:%s' % (host_for_url(server), remote_port))
-        print()
-    elif preset == 'https':
-        print('Connect:')
-        if preferred:
-            print('  Preferred:')
-            print('    https://%s:%s' % (host_for_url(preferred), remote_port))
-            print('  Fallback:')
-            print('    https://%s:%s' % (host_for_url(server), remote_port))
-        else:
-            print('  https://%s:%s' % (host_for_url(server), remote_port))
-        print()
-    else:
-        print('Connect:')
-        if preferred:
-            print('  Preferred:')
-            print('    %s:%s' % (host_for_url(preferred), remote_port))
-            print('  Fallback:')
-            print('    %s:%s' % (host_for_url(server), remote_port))
-        else:
-            print('  %s:%s' % (host_for_url(server), remote_port))
-        print()
-shown = [item for item in services if item.get('enabled', True) is not False]
-if shown or any(not item.get('error') for item in web):
-    print('Who may connect is decided by the access rules of the Server. A connection that')
-    print('closes before any login, or a web page with error 403, was refused there.')
-    for target in sorted({str(item.get('local_ip') or '127.0.0.1') for item in shown if item.get('preset') == 'ssh'}):
-        here = target.startswith('127.') or target in ('localhost', '::1')
-        print('%s checks an SSH login itself, with its own accounts and keys, as in a' % ('This host' if here else target))
-        print('direct connection. "Permission denied" comes from %s.' % ('this host' if here else 'that machine'))
-    print()
-PY
-    return 0
-  fi
-  python3 - "$server" "$services_json_file" "$(frp_os)" "$alias" <<'PY'
-import json,sys
-from pathlib import Path
-server = sys.argv[1]
-raw = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
-alias = (sys.argv[4] if len(sys.argv) > 4 else '').strip()
-if isinstance(raw, dict) and 'services' in raw:
-    services = list((raw.get('services') or {}).values())
-    if not alias:
-        alias = str(raw.get('public_hostname') or '').strip()
-else:
-    services = raw
-preferred = alias if alias and alias != server else ''
-def host_for_url(text):
-    text = str(text or '').strip()
-    if not text:
-        return text
-    if text.startswith('[') and text.endswith(']'):
-        return text
-    try:
-        import ipaddress
-        if isinstance(ipaddress.ip_address(text), ipaddress.IPv6Address):
-            return '[%s]' % text
-    except ValueError:
-        pass
-    return text
-print()
-print('=========================================')
-print(' Data Relay Link Installation Complete')
-print('=========================================')
-print()
-print('Your Data Relay Link Agent is running successfully.')
+    port, preset = item.get('remote_port'), item.get('preset') or 'custom'
+    rows.append((item.get('name') or item.get('id') or preset, {
+        'ssh': 'ssh -p %s <username>@%s' % (port, host),
+        'http': 'http://%s:%s' % (literal, port), 'https': 'https://%s:%s' % (literal, port)}.get(preset, '%s:%s' % (literal, port))))
+for item in web:
+    rows.append((item['name'], 'not published: %s. Continue on the Server: sudo drlink set managed-host' % str(item['error']).rstrip('.')
+                 if item.get('error') else '%s://%s' % (item['scheme'], item['hostname'])))
 print()
 print('Remote Services')
-print('------------------')
-print()
-for item in services:
-    name = item.get('name') or item['id']
-    preset = item.get('preset') or 'custom'
-    remote_port = item.get('remote_port')
-    print(name)
-    print(f"  Local target : {item.get('local_ip')}:{item.get('local_port')}")
-    print(f"  Public port  : {remote_port}")
-    print()
-    if preset == 'ssh':
-        print('Connect from another machine with:')
-        print()
-        if preferred:
-            print('  Preferred:')
-            print(f'    ssh -p {remote_port} <username>@{preferred}')
-            print('  Fallback:')
-            print(f'    ssh -p {remote_port} <username>@{server}')
-        else:
-            print(f'  ssh -p {remote_port} <username>@{server}')
-    elif preset == 'http':
-        print('Access:')
-        print()
-        if preferred:
-            print('  Preferred:')
-            print(f'    http://{host_for_url(preferred)}:{remote_port}')
-            print('  Fallback:')
-            print(f'    http://{host_for_url(server)}:{remote_port}')
-        else:
-            print(f'  http://{host_for_url(server)}:{remote_port}')
-    elif preset == 'https':
-        print('Access:')
-        print()
-        if preferred:
-            print('  Preferred:')
-            print(f'    https://{host_for_url(preferred)}:{remote_port}')
-            print('  Fallback:')
-            print(f'    https://{host_for_url(server)}:{remote_port}')
-        else:
-            print(f'  https://{host_for_url(server)}:{remote_port}')
-    else:
-        print('Connect:')
-        print()
-        if preferred:
-            print('  Preferred:')
-            print(f'    {host_for_url(preferred)}:{remote_port}')
-            print('  Fallback:')
-            print(f'    {host_for_url(server)}:{remote_port}')
-        else:
-            print(f'  {host_for_url(server)}:{remote_port}')
-    print()
-print('For normal operation, this is the only command you need to remember:')
-print()
-print('  sudo drlink')
-print()
-print('Then type help or ? inside the CLI.')
-print()
-print('Useful commands')
-print('---------------')
-print()
-print('Everyday CLI / status / doctor / update:')
-print('  sudo drlink')
-print('  sudo drlink show status')
-print('  sudo drlink system diagnostics')
-print('  sudo drlink system update product')
-print()
-print('Local Agent details:')
-print('  sudo drlink system info')
-print()
-if sys.argv[3] == 'darwin':
-    print('launchd daemon:')
-    print('  sudo launchctl print system/com.datarelay.drlink.frpc')
-else:
-    print('Systemd service:')
-    print('  sudo systemctl status drlink-client --no-pager')
-print()
-print('=========================================')
+width = max([len(name) for name, _address in rows] or [0])
+for name, address in rows:
+    print('  %s  %s' % (name.ljust(width), address))
+if not rows:
+    print('  none')
+elif alias and alias != server:
+    print('  The Server is also reached as %s.' % server)
 PY
+  echo
+  echo "Remote access and AI execution of this host are managed on the Server."
+  echo
+  echo "Stop the Agent   : sudo drlink system pause     (start it again: sudo drlink system resume)"
+  echo "Remove the Agent : sudo drlink system uninstall"
 }
 
 frp_client_install_service_definition() {
@@ -807,7 +594,6 @@ frp_client_redeem_setup() {
   echo "Completing one-time setup ..."
   frp_redeem_bootstrap_locator "$ALLOCATOR_URL" "$MACHINE_ID" "$HOSTNAME_VALUE" \
     "$SERVICES_FILE" ENROLL_ID ENROLL_SECRET || return 1
-  FRP_ZERO_TOUCH_COMPLETE=1
   FRP_SERVICES_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1],encoding="utf-8"))))' "$SERVICES_FILE")"
   export FRP_SERVICES_JSON
   services_load_from_env
@@ -1025,7 +811,6 @@ frp_client_main() {
       frp_emit_failure_class RECOVERY_REQUIRED
       return 1
     fi
-    FRP_ZERO_TOUCH_COMPLETE=1
     FRP_SERVICES_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1],encoding="utf-8"))))' "$SERVICES_FILE")"
     export FRP_SERVICES_JSON
     services_load_from_env
@@ -1324,8 +1109,6 @@ frp_client_main() {
   frp_pending_enroll_clear
 
   print_complete "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}" "$ENROLL_META_FILE"
-  print_agent_state
-  _DRLINK_ENROLLED_NOW=1
   if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" != "1" ]]; then
     _frp_client_enroll_tmp_cleanup
   fi
@@ -1418,22 +1201,11 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
       echo "ERROR: unsafe Agent installation lock path." >&2
       exit 1
     fi
-    unset _DRLINK_EXECUTION_STEP_FOLLOWS _DRLINK_ENROLLED_NOW   # decided here and by the child, never inherited
     export _DRLINK_INSTALL_LOCK_HELD=1
-    if frp_client_offers_execution; then
-      export _DRLINK_EXECUTION_STEP_FOLLOWS=1
-    fi
     if flock -n -o -E 75 "$install_lock" "$BASH" "${_FRP_INSTALL_CLIENT_DIR}/install-client.sh"; then
       exit 0
     else
       rc=$?
-      if [[ "$rc" == 76 && "${_DRLINK_EXECUTION_STEP_FOLLOWS:-}" == "1" ]]; then
-        # The enrollment is complete and the lock is free: another installation or a removal can run
-        # while a person thinks about the answer. The approval checks the enrollment again before it is saved.
-        unset _DRLINK_INSTALL_LOCK_HELD _DRLINK_EXECUTION_STEP_FOLLOWS
-        offer_local_execution
-        exit 0
-      fi
       if [[ "$rc" == 75 ]]; then
         echo "ERROR: another Agent installation is in progress." >&2
         frp_emit_failure_class CLIENT_LOCK_BUSY
@@ -1444,9 +1216,5 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
   fi
   frp_client_main
   rc=$?
-  # 76 tells the process that holds the lock that this host was enrolled now; a repair is not.
-  if [[ "$rc" == 0 && "${_DRLINK_ENROLLED_NOW:-}" == "1" && "${_DRLINK_EXECUTION_STEP_FOLLOWS:-}" == "1" ]]; then
-    exit 76
-  fi
   exit "$rc"
 fi

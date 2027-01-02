@@ -19,6 +19,7 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_rule_expiry.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_execution_accounts.py
   drlink_ai_access_setup.py
   drlink_ai_readiness.py
   drlink_server_setup.py
@@ -80,6 +81,7 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   drlink_db_watch.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_execution_accounts.py
   drlink_ai_access_setup.py
   drlink_ai_readiness.py
   drlink_server_setup.py
@@ -139,6 +141,7 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   drlink_db_watch.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_execution_accounts.py
   drlink_ai_access_setup.py
   drlink_ai_readiness.py
   drlink_server_setup.py
@@ -205,6 +208,7 @@ FRP_POLICY_RUNTIME_MODULES=(
   drlink_rule_expiry.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_execution_accounts.py
   drlink_ai_access_setup.py
   drlink_ai_readiness.py
   drlink_server_setup.py
@@ -227,6 +231,7 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_rule_expiry.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_execution_accounts.py
   drlink_ai_access_setup.py
   drlink_ai_readiness.py
   drlink_server_setup.py

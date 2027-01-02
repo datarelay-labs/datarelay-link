@@ -15,7 +15,7 @@ import sys
 import drlink_v24 as v24
 import drlink_v24_wizard as wizard
 from drlink_ai_readiness import (
-    APPROVE_THERE, HOST_DEFAULT, READ_ONLY, _platform, host_readiness, is_verified, managed_hosts,
+    HOST_DEFAULT, READ_ONLY, _platform, approve_command, host_readiness, is_verified, managed_hosts,
     readiness_text, reported_profile, rule_hosts, rule_obstacle, server_readiness, show_rule_readiness,
     verified_identities)
 from drlink_control_db import ControlPlaneError
@@ -133,7 +133,7 @@ def _host_choice(plane, name, client):
     platform = _platform(plane, client)
     return "%s \u2014 %s, %s, %s" % (name, _PLATFORM_NAMES.get(platform, platform), plane.managed_host_connectivity(client), {
         "windows": "AI operations only through a Rule of this one host", "macos": "no AI commands or file operations"}.get(
-            platform, "runs as %s" % profile["default"] if profile else "no execution account approved yet"))
+            platform, "runs as %s" % profile["default"] if profile else "no account for AI commands approved yet"))
 
 
 def _new_group(plane, io, taken) -> dict:
@@ -305,31 +305,56 @@ def _server_account(plane, io, capabilities):
     return {"default": account, "accounts": sorted({account, *extra})}
 
 
+def _approval_step(plane, io, target) -> None:
+    """Hosts of this target where nothing is approved yet: the approval is one question here, not a visit to each host."""
+    import drlink_execution_accounts as accounts
+
+    def approve(io):
+        hosts = accounts.undecided(plane, _target_hosts(plane, target))
+        if not hosts:
+            return
+        names = [name for name, _client in hosts]
+        _emit(io, "No OS account is approved for AI commands on %s%s yet." % (
+            ", ".join(names[:5]), " and %d more" % (len(names) - 5) if len(names) > 5 else ""))
+        try:
+            if _ask_yes_no(io, "Approve one now? Without it AI commands stay refused there", default=True):
+                accounts.approve_step(plane, io, hosts)
+                return
+        except WizardCancelled:
+            pass
+        except ControlPlaneError as exc:
+            _emit(io, "ERROR: %s" % str(exc).removeprefix("ERROR:").strip())
+        _emit(io, "Nothing was approved. Later: sudo drlink set managed-host")
+    if accounts.undecided(plane, _target_hosts(plane, target)):
+        wizard.aside(io, approve)
+
+
 def _run_as_step(plane, io, target, capabilities, *, ask=False, present=None):
     """The execution binding of the Rule. Without ``ask`` there is a question only when more than one account is approved."""
     if not set(capabilities) - {"host-info"}:
         return None
     if target["kind"] == TARGET_SERVER:
         return v24.normalize_ai_execution_binding(_server_account(plane, io, capabilities))
+    _approval_step(plane, io, target)
     if not _account_bound(plane, target):
         if ask:
-            _emit(io, "The account of this host is decided there: an Agent from before approvals and Windows know no account choice.")
+            _emit(io, "There is no account to choose: a Windows host runs as SYSTEM, and an Agent from before approvals as itself.")
         return None
     client = _one_client(plane, target)
     profile = reported_profile(client) if client is not None else None
     if profile is None:
         if ask:
-            _emit(io, "Each host uses the default account approved there. Nothing else can be chosen for this target.")
+            _emit(io, "Each host uses the default account approved for it. Nothing else can be chosen for this target.")
         return dict(HOST_DEFAULT)
     management = bool(set(capabilities) - READ_ONLY)
     names = [name for name, spec in profile["accounts"].items() if management or not spec["administrative"]]
     if not names:
-        raise ControlPlaneError("%s has approved administrators only. Read Only needs an ordinary account there: %s" % (
-            target["label"], APPROVE_THERE))
+        raise ControlPlaneError("%s has approved administrators only. Read Only needs an ordinary account: %s" % (
+            target["label"], approve_command(target["label"])))
     ordinary = not profile["accounts"][profile["default"]]["administrative"]
     if ordinary and not ask and len(names) == 1:
         return dict(HOST_DEFAULT)
-    standard = "The default approved on the host (now %s; recommended)" % profile["default"]
+    standard = "The default approved for the host (now %s; recommended)" % profile["default"]
     labels = {"%s%s" % (name, " \u2014 ADMINISTRATOR" if profile["accounts"][name]["administrative"] else ""): name for name in names}
     now = next((label for label, name in labels.items() if present and present != HOST_DEFAULT and name == present["default"]), None)
     choice = _ask_choice(io, "Run As on %s" % target["label"], ([standard] if ordinary else []) + list(labels),
@@ -471,12 +496,14 @@ def _review_lines(plane, values, existing) -> list:
     target, capabilities = values["target"], values["permission"]["capabilities"]
     lines = ["Operation       : %s" % ("Change Rule" if existing is not None else "New Rule"), "Rule name       : %s" % values["name"]]
     lines += ["%-16s: %s" % item for item in _summary(values).items()]
-    if values["expires"]:
-        lines.append("Expires         : %s" % values["expires"])
+    if values["expires"] and values["expires"] != "never":
+        lines.append("Expires         : %s" % expiry.format_expiry(expiry.parse_expires(values["expires"])))
+    elif values["expires"] == "never":
+        lines.append("Expires         : permanent")
     elif existing is not None and existing["expires_at"]:
         lines += expiry.row_detail_lines(existing, pad=True)
     else:
-        lines.append("Expires         : never")
+        lines.append("Expires         : permanent")
     lines += ["", "Applies to:"]
     lines.append({TARGET_SERVER: "  This Server only. Managed Hosts need a Rule of their own.",
                   TARGET_ALL: "  Every current trusted Managed Host and each one enrolled later. Not this Server.",
@@ -485,7 +512,7 @@ def _review_lines(plane, values, existing) -> list:
                   TARGET_GROUP: "  Every current member and each host added later. A host that leaves loses it at once."}[target["kind"]])
     entries = _entries(plane, values)
     if _all_denied(entries):
-        lines += ["", "No target can run this Rule with its current platform and local approvals.",
+        lines += ["", "No target can run this Rule with its current platform and approvals.",
                   "Apply asks once more before such a Rule is stored.", ""]
     obstacle = _obstacle(plane, values, existing)
     if obstacle:
@@ -529,7 +556,8 @@ def _edit_step(plane, io, values, existing, before):
         if not values["paths"]:
             _emit(io, "These permissions use no directories.")
     elif field == "Expiry":
-        values["expires"] = _ask_expires(io, previous=values["expires"])
+        values["expires"] = _ask_expires(io, previous=values["expires"], stored=existing["expires_at"] if existing is not None else None,
+                                         existing=existing is not None)
     elif field == "Background job limit":
         values["job_timeout"] = _job_step(io, values["job_timeout"])
     elif field == "Enabled":
@@ -645,6 +673,7 @@ def run_ai_access_wizard(plane, name=None, *, source_identity=None, io=None) -> 
                       "enabled": True, "name": name, "named": name is not None}
             values["execution"] = _run_as_step(plane, io, target, permission["capabilities"])
             values["paths"] = _paths_step(plane, io, target, permission["capabilities"])
+            values["expires"] = _ask_expires(io)
             values["name"] = name or _rule_name(plane, values)
             reviewed, before = wizard._reviewed(plane, "ai_policy_rules", values["name"]), values
         while True:

@@ -195,6 +195,7 @@ python3 tests/test-public-help-required-operands.py
 python3 tests/test-cli-name-spelling-and-examples.py
 python3 tests/test-ai-path-scope-patterns.py
 python3 tests/test-execution-exceptions.py
+python3 tests/test-central-execution-accounts.py
 python3 tests/test-restored-ai-identity-return.py
 python3 tests/test-request-batch-isolation.py
 python3 tests/test-mcp-overload-answer.py

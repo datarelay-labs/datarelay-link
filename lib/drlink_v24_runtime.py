@@ -219,17 +219,196 @@ def load_agent_execution_record(root=None):
 
 
 def agent_execution_report(root=None):
-    """What the Server tells its operator about the approval here; None when it cannot be read."""
+    """What the Server tells its operator about the approval here; None when it cannot be read.
+
+    ``managed`` is what the Server needs to decide: the accounts of this host, a block by its own
+    administrator, and which decision this Agent has carried out.
+    """
     from drlink_mcp_full_control import approved_accounts
     try:
         record=load_agent_execution_record(root)
-        if record is None:
-            return {"state":"none","refused":{}}
-        if not record["profile"]:
-            return {"state":"withdrawn","refused":{}}
-        return {"state":"approved","refused":approved_accounts(record["profile"])[1]}
+        receipt=execution_policy_receipt(root)
+        profile=record["profile"] if record else None
+        report={"state":"approved" if profile else "withdrawn" if record else "none",
+                "refused":approved_accounts(profile)[1] if profile else {}}
     except (ControlPlaneError,OSError,ValueError,KeyError):
         return None
+    report["managed"]={"version":1,"accounts":reportable_accounts(),"blocked":receipt["blocked"],
+        "generation":profile["generation"] if profile else None,
+        "policy":{key:receipt[key] for key in ("serial","id","state","reason")} if receipt["serial"] else None}
+    return report
+
+
+def reportable_accounts() -> list:
+    """Existing accounts of this host that a person or a service could run commands with, and root."""
+    import pwd
+    import drlink_mcp_full_control as full
+    found=[]
+    for user in sorted(pwd.getpwall(),key=lambda user:(user.pw_uid!=0,user.pw_uid)):
+        if (user.pw_uid>=60000 or Path(user.pw_shell or "/bin/sh").name in ("nologin","false","sync","shutdown","halt")
+                or user.pw_dir in ("","/") or not Path(user.pw_dir).is_dir()):
+            continue
+        try:identity=full.identity_digest(full._local_account_identity(user.pw_name))
+        except (full.FullControlDenied,OSError):continue
+        found.append({"name":user.pw_name,"uid":user.pw_uid,"home":user.pw_dir,"identity":identity})
+    return found[:128]
+
+
+# -- decisions of the Server about AI execution on this host ------------------
+# The Server decides which accounts AI operations may use here. This Agent takes a decision only from
+# the signed answer to its own heartbeat, checks that it was made for this host, this enrollment and
+# after every decision it knows, and then stores it as its own approval, which is what it enforces.
+# An administrator of this host can always stop AI operations here; only one of this host lifts that.
+
+def _execution_policy_path(root=None) -> Path:
+    return _base(root)/"etc/frp/client-execution-policy.json"
+
+
+def agent_execution_enrollment(root=None) -> str:
+    """Digest of the identity that this enrollment of the host signs with, as the Server computes it."""
+    import hashlib
+    import drlink_mgmt_sync as mgmt
+    public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(root))
+    return hashlib.sha256(public.encode("utf-8")).hexdigest()
+
+
+def execution_policy_receipt(root=None) -> dict:
+    """What this Agent last heard from its Server about AI execution, and whether it is blocked here.
+
+    A record of an earlier enrollment says nothing about this one, except that a block goes on.
+    """
+    path=_execution_policy_path(root)
+    empty={"version":1,"enrollment":"","serial":0,"id":"","state":"none","reason":"","blocked":False}
+    try:
+        info=path.lstat()
+    except FileNotFoundError:
+        # An approval that an earlier release withdrew here was a decision of this host's administrator.
+        record=load_agent_execution_record(root)
+        return dict(empty,blocked=record is not None and record["profile"] is None)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=path.parent.stat().st_uid or info.st_mode&0o077:
+        raise ControlPlaneError("Unsafe record of the Server's execution decisions")
+    receipt=json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(receipt,dict) or set(receipt)!=set(empty) or type(receipt["serial"]) is not int
+            or type(receipt["blocked"]) is not bool or receipt["version"]!=1):
+        raise ControlPlaneError("Invalid record of the Server's execution decisions")
+    if receipt["enrollment"]!=agent_execution_enrollment(root):
+        return dict(empty,blocked=receipt["blocked"])
+    return receipt
+
+
+def _store_execution_receipt(root,receipt):
+    from frp_control_locks import durable_replace
+    path=_execution_policy_path(root)
+    fd,tmp=tempfile.mkstemp(prefix=path.name+".",suffix=".tmp",dir=str(path.parent))
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as stream:
+            stream.write(json.dumps(receipt,indent=2,sort_keys=True)+"\n")
+            stream.flush();os.fsync(stream.fileno())
+        durable_replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+    return receipt
+
+
+def _execution_policy_lock(root):
+    from frp_control_locks import ExclusiveFileLock
+    return ExclusiveFileLock(_execution_policy_path(root).with_name("client-execution-policy.lock"))
+
+
+def _checked_execution_policy(message) -> dict:
+    """The decision of a signed answer in its one exact shape."""
+    def digest(value):
+        return isinstance(value,str) and re.fullmatch("[0-9a-f]{64}",value)
+    if (not isinstance(message,dict) or set(message)!={"version","host","enrollment","serial","id","policy"}
+            or message["version"]!=1 or type(message["serial"]) is not int or not 0<message["serial"]<2**62
+            or not digest(message["id"]) or not digest(message["enrollment"]) or not isinstance(message["host"],str)):
+        raise ControlPlaneError("The Server sent a decision about AI execution in an unknown form")
+    policy=message["policy"]
+    if policy is None:
+        return message
+    if (not isinstance(policy,dict) or set(policy)!={"default","accounts"} or not isinstance(policy["accounts"],dict)
+            or not 1<=len(policy["accounts"])<=128 or policy["default"] not in policy["accounts"]
+            or any(not isinstance(spec,dict) or set(spec)!={"administrative","roots","cwd","identity"}
+                   or type(spec["administrative"]) is not bool or not digest(spec["identity"])
+                   for spec in policy["accounts"].values())):
+        raise ControlPlaneError("The Server sent a decision about AI execution in an unknown form")
+    return message
+
+
+def _approval_of_policy(message) -> dict:
+    """The approval record that carries out a decision; every account must still be the one that was chosen."""
+    import drlink_mcp_full_control as full
+    policy=message["policy"]
+    for name,spec in sorted(policy["accounts"].items()):
+        try:identity=full._local_account_identity(name)
+        except full.FullControlDenied as exc:
+            raise ControlPlaneError("Account %s cannot be used: %s"%(name,exc)) from exc
+        if full.identity_digest(identity)!=spec["identity"]:
+            raise ControlPlaneError("Account %s is not the one that was chosen on the Server; it has changed since"%name)
+        if identity["uid"]==0 and not spec["administrative"]:
+            raise ControlPlaneError("Account %s is an administrator and was not approved as one"%name)
+    try:
+        return full.approve_execution_profile(policy["default"],{name:{key:spec[key] for key in ("administrative","roots","cwd")}
+            for name,spec in policy["accounts"].items()},generation=message["id"])
+    except full.FullControlDenied as exc:
+        raise ControlPlaneError("The approved directories cannot be used on this host: %s"%exc) from exc
+
+
+def apply_execution_policy(message,root=None) -> dict:
+    """Carry out one decision of the Server. Returns the receipt; a decision that is not for this host,
+    or that an earlier one of the Server replaced, raises and changes nothing."""
+    message=_checked_execution_policy(message)
+    with _execution_policy_lock(root):
+        _,_,machine=_read_protected_execution_state(root)
+        enrollment=agent_execution_enrollment(root)
+        if message["host"]!=machine:
+            raise ControlPlaneError("The Server sent a decision that was made for another host")
+        if message["enrollment"]!=enrollment:
+            raise ControlPlaneError("The Server sent a decision that was made for an earlier enrollment of this host")
+        receipt=execution_policy_receipt(root)
+        if message["serial"]<receipt["serial"] or (message["serial"]==receipt["serial"] and message["id"]!=receipt["id"]):
+            raise ControlPlaneError("The Server sent a decision that a later one has replaced")
+        record=load_agent_execution_record(root)
+        held=record["profile"] if record else None
+        receipt=dict(receipt,version=1,enrollment=enrollment,serial=message["serial"],id=message["id"],reason="")
+        token,generation=agent_enrollment_token(root),record["generation"] if record else None
+
+        def end_held():
+            if held is not None:
+                persist_approved_agent_execution(root,None,expected_generation=generation)
+
+        if receipt["blocked"]:
+            end_held()
+            return _store_execution_receipt(root,dict(receipt,state="blocked",reason="blocked by an administrator of this host"))
+        if message["policy"] is None:
+            end_held()
+            return _store_execution_receipt(root,dict(receipt,state="withdrawn"))
+        if held is not None and held["generation"]==message["id"]:
+            return _store_execution_receipt(root,dict(receipt,state="applied"))
+        try:
+            profile=_approval_of_policy(message)
+        except ControlPlaneError as exc:
+            # A later decision replaces the earlier one also when it cannot be carried out.
+            end_held()
+            return _store_execution_receipt(root,dict(receipt,state="refused",reason=str(exc)[:300]))
+        persist_approved_agent_execution(root,profile,expected_generation=generation,expected_enrollment=token)
+        return _store_execution_receipt(root,dict(receipt,state="applied"))
+
+
+def set_execution_block(blocked,root=None) -> dict:
+    """The emergency stop of this host, and its end. Ending it approves nothing by itself: the present
+    decision of the Server applies again with the next heartbeat."""
+    if os.geteuid()!=0:
+        raise ControlPlaneError("This needs an administrator of this host")
+    with _execution_policy_lock(root):
+        receipt=dict(execution_policy_receipt(root),blocked=bool(blocked))
+        receipt["enrollment"]=receipt["enrollment"] or agent_execution_enrollment(root)
+        receipt.update(state="blocked" if blocked else "none",reason="")
+        _store_execution_receipt(root,receipt)     # first: nothing brings the approval back from here on
+        record=load_agent_execution_record(root)
+        if blocked and record is not None and record["profile"] is not None:
+            persist_approved_agent_execution(root,None,expected_generation=record["generation"])
+    return receipt
 
 
 def _approved_profile_from_state(state,machine):
@@ -299,7 +478,7 @@ def _no_installation_running(root, needed=True):
             lock.__enter__()
         except LockTimeout as exc:
             raise ControlPlaneError('An installation, update or removal is running on this host. Nothing was saved. '
-                                    'When it has ended: sudo drlink system execution') from exc
+                                    'The Agent tries again by itself.') from exc
         try:
             yield
         finally:
@@ -308,14 +487,15 @@ def _no_installation_running(root, needed=True):
 
 
 def persist_approved_agent_execution(root, profile, *, expected_generation, expected_enrollment=None):
-    """Existing local configuration transaction; caller owns reviewed setup.
+    """The one writer of the approval on this host; the caller owns what was decided.
 
     ``expected_enrollment`` is the agent_enrollment_token of the review: an answer
     that was given for an enrollment that is gone is never saved for its successor.
     A withdrawal (``profile`` None) only takes away: it needs neither, so that it works
     on a host whose enrollment is damaged or whose installation does not end.
 
-    Do not call from a remote execution request. Missing approval and any
+    Only ``apply_execution_policy`` (a verified decision of the Server) and ``set_execution_block``
+    call it, never an execution request. Missing approval and any
     uncertain replacement remain denied; retain unrelated service state.
     """
     import drlink_v24 as v24
@@ -326,7 +506,7 @@ def persist_approved_agent_execution(root, profile, *, expected_generation, expe
     def still_the_reviewed_enrollment():
         if profile is not None and expected_enrollment is not None and agent_enrollment_token(root)!=expected_enrollment:
             raise ControlPlaneError('This host was enrolled again after the review. Nothing was saved. '
-                                    'Review it for the present enrollment: sudo drlink system execution')
+                                    'Approve it again on the Server.')
     path,_,_ = _read_protected_execution_state(root)
     still_the_reviewed_enrollment()
     with ExclusiveFileLock(path.with_name('client-software-upgrade.lock')), \

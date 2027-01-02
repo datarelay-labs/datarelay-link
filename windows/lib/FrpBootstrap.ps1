@@ -994,6 +994,8 @@ function Invoke-FrpAgentLifecycle {
     $bodyObject = [ordered]@{ state = $State; platform = 'windows'; remote_service_capabilities = @('ack_v1','cancel_v1','epoch_v1','hostname_v1') }
     # Results of Server-managed Remote Service requests ride in the signed body.
     if (@($RemoteServiceResults).Count -gt 0) { $bodyObject['remote_service_results'] = @($RemoteServiceResults) }
+    $execution = Get-FrpExecutionReport
+    if ($null -ne $execution) { $bodyObject['execution'] = $execution }
     $body = Get-FrpCanonicalJson -Object $bodyObject
     $ts = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
     $nonce = New-FrpNonce
@@ -1019,6 +1021,8 @@ function Invoke-FrpAgentLifecycle {
     if (-not $received -or -not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
         throw 'ERROR: lifecycle response HMAC verification failed'
     }
+    # A decision about AI execution counts only in the answer to this very request, never in a recorded one.
+    if ($copy.ContainsKey('execution_policy') -and [string]$copy['request_nonce'] -cne $nonce) { $copy.Remove('execution_policy') }
     if (@($copy['remote_service_negotiated']) -contains 'epoch_v1') {
         $epoch = $copy['server_epoch']
         if ($epoch -isnot [string] -or -not $epoch -or -not $copy.Contains('remote_service_requests')) {

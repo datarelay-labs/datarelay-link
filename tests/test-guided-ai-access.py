@@ -73,6 +73,13 @@ class Setup(unittest.TestCase):
         self.registry.write_text(json.dumps(data))
         self.plane.record_agent_platform(machine, platform)
         self.approve(machine, approved)
+        if platform == "linux":
+            self.report(machine)
+
+    def report(self, machine, state="none", refused=None, **managed):
+        """The heartbeat of an Agent that takes decisions about AI execution from this Server."""
+        self.plane.record_agent_execution(machine, {"state": state, "refused": refused or {}, "managed": {
+            "version": 1, "accounts": [], "blocked": False, **managed}}, enrollment="c" * 64)
 
     def approve(self, machine, approved):
         self.generation = getattr(self, "generation", 0) + 1
@@ -114,7 +121,7 @@ class Flow(Setup):
 
     def test_the_target_lists_name_the_platform_and_what_it_cannot_do(self):
         self.host(A, "lin01", profile(account("dev", 1000)))
-        code, text = self.guided(["1", "3", "1", "1", "1"])
+        code, text = self.guided(["1", "3", "1", "1", "1", "1"])
         self.assertEqual(code, 0, text)
         self.assertIn("lin01 \u2014 Linux, connected, runs as dev", text)
         self.assertNotIn("macOS", text)
@@ -128,7 +135,7 @@ class Flow(Setup):
         self.assertIn("win01: Windows runs AI commands and file operations only through a Rule of that Individual Managed Host", text)
         self.assertIn("mac01 \u2014 macOS, connected, no AI commands or file operations", text)
         self.assertIn("win01 \u2014 Windows, connected, AI operations only through a Rule of this one host", text)
-        code, text = self.guided(["1", "1", "4", "1", "desktops", "1,3", "1", "1"])
+        code, text = self.guided(["1", "1", "4", "1", "desktops", "1,3", "1", "1", "1"])
         self.assertEqual(code, 0, text)
         shown = wizard.ScriptedIO(["4", "1"])
         self.assertEqual(access._target_step(self.plane, shown)["label"], "Managed Host Group desktops")
@@ -147,7 +154,7 @@ class Flow(Setup):
 
     def test_review_of_a_disabled_rule_says_that_it_is_not_in_effect(self):
         self.host(A, "test01", profile(account("dev", 1000)))
-        self.guided(["1", "3", "1", "2", "1"])
+        self.guided(["1", "3", "1", "2", "1", "1"])
         existing = self.rule(self.rules()[0])
         values = access._stored_values(self.plane, existing)
         self.assertNotIn("Not in effect", "\n".join(access._review_lines(self.plane, values, existing)))
@@ -187,7 +194,7 @@ class Flow(Setup):
 
     def test_new_rule_asks_run_as_when_host_has_multiple_approved_accounts(self):
         self.host(A, "test01", profile(account("dev", 1000), account("ops", 1001)))
-        code, text = self.guided(["1", "3", "1", "2", "3", "n", "1"])
+        code, text = self.guided(["1", "3", "1", "2", "3", "n", "1", "1"])
         self.assertEqual(code, 0, text)
         self.assertIn("Run As on test01", text)
         self.assertEqual(len(self.rules()), 1, text)
@@ -213,7 +220,7 @@ class Flow(Setup):
         self.host(A, "test01", profile(account("dev", 1000)))
         self.host(B, "test02", profile(account("ops", 1001)))
         # identity, Individual Managed Host, test01, Run Commands, Apply
-        code, text = self.guided(["1", "3", "1", "2", "1"])
+        code, text = self.guided(["1", "3", "1", "2", "1", "1"])
         self.assertEqual(code, 0, text)
         self.assertEqual(self.rules(), ["codex-test01-run"])
         self.assertEqual(v24.ai_rule_execution(self.rule("codex-test01-run")), {"mode": "host-default"})
@@ -225,7 +232,7 @@ class Flow(Setup):
 
     def test_the_directories_stay_those_that_the_host_approved(self):
         self.host(A, "test01", profile(account("dev", 1000)))
-        self.guided(["1", "3", "1", "3", "1"])
+        self.guided(["1", "3", "1", "3", "1", "1"])
         self.assertEqual(v24.list_ai_policy_path_scopes(self.plane, "codex-test01-manage"), ["/**"])
         self.assertEqual(self.decide("codex", "test01", "read_file", "/home/dev/x")["action"], "ALLOW")
         for outside in ("/etc/shadow", "/home/other/x", "/home/dev/../other/x"):
@@ -245,7 +252,7 @@ class Flow(Setup):
             self.identity(name)
             return 0
         with mock.patch.object(wizard, "run_ai_identity_wizard", side_effect=sign_in):
-            code, text = self.guided(["1", "2", "claude-a", "2", "1", "1"])
+            code, text = self.guided(["1", "2", "claude-a", "2", "1", "1", "1"])
         self.assertEqual(self.rules(), ["claude-a-all-hosts-read"], text)
 
     def test_group_made_in_the_flow_and_membership_decides_without_a_rule_change(self):
@@ -253,8 +260,8 @@ class Flow(Setup):
             self.host(machine, name, profile(account("dev", 1000)))
         self.identity("claude")
         # codex: group A with test01; claude: group B with test02
-        self.guided(["2", "4", "1", "group-a", "1", "2", "1"])
-        self.guided(["1", "4", "2", "group-b", "2", "2", "1"])
+        self.guided(["2", "4", "1", "group-a", "1", "2", "1", "1"])
+        self.guided(["1", "4", "2", "group-b", "2", "2", "1", "1"])
         self.assertEqual(self.rules(), ["claude-group-b-run", "codex-group-a-run"])
         want = {("codex", "test01"): "ALLOW", ("codex", "test02"): "DENY", ("claude", "test01"): "DENY", ("claude", "test02"): "ALLOW"}
         for (who, host), action in want.items():
@@ -270,25 +277,25 @@ class Flow(Setup):
 
     def test_cancel_and_back_store_nothing(self):
         self.host(A, "test01", profile(account("dev", 1000)))
-        code, text = self.guided(["1", "4", "1", "new-group", "1", "2", "3"])
+        code, text = self.guided(["1", "4", "1", "new-group", "1", "2", "1", "3"])
         self.assertEqual((code, self.rules(), v24.list_ai_managed_host_groups(self.plane)), (0, [], {}))
         # Back from the permissions to another target
-        self.guided(["1", "2", "0", "3", "1", "1", "1"])
+        self.guided(["1", "2", "0", "3", "1", "1", "1", "1"])
         self.assertEqual(self.rules(), ["codex-test01-read"])
 
     def test_an_administrator_is_never_chosen_without_being_named(self):
         self.host(A, "test01", profile(account("root", 0, "/root", admin=True), account("dev", 1000)))
-        code, text = self.guided(["1", "2", "2", "1", "y"])     # all hosts, Run Commands, stored although every host refuses it
+        code, text = self.guided(["1", "2", "2", "1", "1", "y"])     # all hosts, Run Commands, stored although every host refuses it
         self.assertIn("DEFAULT ACCOUNT IS AN ADMINISTRATOR", text)
         self.assertEqual(self.decide("codex", "test01", "exec", "/root")["action"], "DENY")
-        code, text = self.guided(["1", "1", "3", "1", "2", "root", "n", "1"])
+        code, text = self.guided(["1", "1", "3", "1", "2", "root", "n", "1", "1"])
         self.assertIn("ADMINISTRATOR: this Rule names an account with full rights", text)
         self.assertEqual(self.decide("codex", "test01", "exec", "/root", run_as="root")["action"], "ALLOW")
 
     def test_change_an_existing_rule_shows_before_and_after_and_keeps_its_own_permission_object(self):
         self.host(A, "test01", profile(account("dev", 1000)))
         v24.set_permission_object(self.plane, "profile-read-only", permissions=["host-info"], oneshot=True)
-        self.guided(["1", "3", "1", "1", "1"])
+        self.guided(["1", "3", "1", "1", "1", "1"])
         self.assertEqual(sorted(v24.expand_permissions(self.plane, "profile-read-only")), ["host-info"])
         self.assertEqual(sorted(v24.expand_permissions(self.plane, "profile-read-only-2")), sorted(readiness.READ_ONLY))
         # What broadens access asks once more after the Review
@@ -338,7 +345,7 @@ class Readiness(Setup):
         self.host(A, "test01", profile(account("dev", 1000)))
         self.host(B, "win", None, platform="windows")
         self.host(C, "mac", None, platform="macos")
-        self.guided(["1", "2", "2", "1"])
+        self.guided(["1", "2", "2", "1", "1"])
         name = self.rules()[0]
 
         def shown():
@@ -347,10 +354,12 @@ class Readiness(Setup):
         self.assertRegex(shown(), r"mac\s+Denied\s+-\s+NOT SUPPORTED ON MACOS")
         self.assertRegex(shown(), r"win\s+Denied\s+-\s+WINDOWS NEEDS ITS OWN RULE")
         self.approve(A, None)
-        self.assertIn("LOCAL APPROVAL WITHDRAWN", shown())
-        self.assertIn("Next on test01: sudo drlink system execution", shown())
-        self.plane.conn.execute("DELETE FROM system_meta WHERE key LIKE 'ai_execution_ended:%'")
-        self.assertIn("LOCAL APPROVAL REQUIRED", shown())
+        self.assertRegex(shown(), r"test01\s+Allowed\s+-\s+NOT APPROVED")
+        self.assertIn("Next on this Server: sudo drlink set managed-host test01", shown())
+        self.report(A, "withdrawn", blocked=True)
+        self.assertRegex(shown(), r"test01\s+Allowed\s+-\s+BLOCKED ON THE HOST")
+        self.assertIn("Next on test01: sudo drlink system execution configure", shown())
+        self.report(A)
         self.approve(A, profile(account("dev", 1000)))
         self.plane.upsert_client(A, label="test01", hostname="test01", connected=False)
         self.assertIn("HOST OFFLINE", shown())
@@ -362,19 +371,19 @@ class Readiness(Setup):
 
     def test_a_changed_account_is_told_from_a_missing_approval(self):
         self.host(A, "test01", profile(account("dev", 1000)))
-        self.guided(["1", "3", "1", "2", "1"])
+        self.guided(["1", "3", "1", "2", "1", "1"])
         row = self.rule("codex-test01-run")
         reason = "the account changed after its approval (UID)"
-        self.plane.record_agent_execution(A, {"state": "approved", "refused": {"dev": reason}})
+        self.report(A, "approved", {"dev": reason})
         text = readiness.show_rule_readiness(self.plane, row)
         self.assertRegex(text, r"test01\s+Allowed\s+dev\s+ACCOUNT CHANGED")
-        self.assertIn("Next on test01: sudo drlink system execution\ndev: %s." % reason, text)
+        self.assertIn("Next on this Server: sudo drlink set managed-host test01\ndev: %s." % reason, text)
         self.approve(A, None)
         self.assertIn("ACCOUNT CHANGED", readiness.show_rule_readiness(self.plane, row))
-        self.plane.record_agent_execution(A, {"state": "withdrawn", "refused": {}})
-        self.assertIn("LOCAL APPROVAL WITHDRAWN", readiness.show_rule_readiness(self.plane, row))
+        self.report(A)
+        self.assertIn("NOT APPROVED", readiness.show_rule_readiness(self.plane, row))
         self.approve(A, profile(account("dev", 1000)))
-        self.plane.record_agent_execution(A, {"state": "approved", "refused": {}})
+        self.report(A, "approved")
         self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"test01\s+Allowed\s+dev\s+READY")
 
     def test_the_report_of_an_agent_is_bounded_text(self):
@@ -389,7 +398,7 @@ class Readiness(Setup):
 
     def test_ready_is_told_from_an_operation_that_really_ran(self):
         self.host(A, "test01", profile(account("dev", 1000)))
-        self.guided(["1", "3", "1", "2", "1"])
+        self.guided(["1", "3", "1", "2", "1", "1"])
         row = self.rule("codex-test01-run")
         self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"Last real operation .*\n  test01: none yet")
         self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="DISPATCHING")
@@ -404,7 +413,7 @@ class Readiness(Setup):
 
     def test_shown_by_the_commands_people_use(self):
         self.host(A, "test01", profile(account("dev", 1000)))
-        self.guided(["1", "3", "1", "2", "1"])
+        self.guided(["1", "3", "1", "2", "1", "1"])
         for words in (["ai-access", "codex-test01-run"], ["ai-identity", "codex"], ["managed-host", "test01"]):
             out = StringIO()
             with redirect_stdout(out):
@@ -465,15 +474,6 @@ class LocalApproval(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"SUDO_USER": "installer", "SUDO_UID": uid}):
                     self.assertEqual(wizard._calling_account(), found, uid)
 
-    def test_the_last_step_of_an_installation_never_asks_twice(self):
-        plane = SimpleNamespace(root="/")
-        approved = {"generation": "g", "profile": {"default": "installer", "accounts": {}}}
-        with mock.patch.object(wizard, "_local_execution_record", return_value=("agent", approved)), \
-                mock.patch.object(wizard, "_local_execution_store", return_value=(None, None, ControlPlaneError)), \
-                mock.patch("drlink_mcp_full_control.approved_accounts", return_value=({}, {})):
-            io = wizard.ScriptedIO([])
-            self.assertEqual(wizard._local_execution_review(plane, io, "install"), 0)
-            self.assertEqual(io.out, [])
 
 if __name__ == "__main__":
     unittest.main()

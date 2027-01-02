@@ -480,7 +480,7 @@ class WhoMayConnect(Enrollment):
         return self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["1", "", *answers])
 
     def manage(self, *answers):
-        return self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), [*answers, "9"])
+        return self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), [*answers, "10"])
 
     def evaluate(self, source, destination="test01", port=2222):
         return self.plane.evaluate_remote_access(source, destination, "tcp", port)["action"]
@@ -500,7 +500,7 @@ class WhoMayConnect(Enrollment):
         self.host()
         before = self.state()
         # Add, HTTPS on 8443, name, on the host itself, by hostname, the origin check; Cancel in the Review; Done
-        io = EveryoneWhereAsked(["1", "3", "8443", "", "", "", "2", "3", "9"])
+        io = EveryoneWhereAsked(["1", "3", "8443", "", "", "", "2", "3", "10"])
         with redirect_stdout(StringIO()):
             setup.run_managed_host_wizard(self.plane, MACHINE, io)
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"))
@@ -541,7 +541,7 @@ class WhoMayConnect(Enrollment):
         self.assertEqual(self.evaluate("198.51.100.7"), "DENY")
         # Who may connect; allow a source; ssh is the second of db and ssh; name; a new Network Object; enabled; Apply; Done
         source = str(len(v24.list_network_objects(self.plane)) + 1)
-        code, text = self.manage("3", "1", "2", "", source, "my-pc", "1", "198.51.100.7", "", "1", "2")
+        code, text = self.manage("3", "1", "2", "", source, "my-pc", "1", "198.51.100.7", "", "1", "1", "2")
         self.assertEqual(code, 0, text)
         self.assertEqual(self.state(), ("whitelist", "enabled"), text)
         self.assertEqual(self.evaluate("198.51.100.7"), "ALLOW", text)
@@ -561,7 +561,7 @@ class WhoMayConnect(Enrollment):
         self.plane.conn.execute("UPDATE remote_service_meta SET destination_name='db-server', destination_client_id=NULL WHERE service_id='p1'")
         self.plane.conn.commit()
         names = [r["name"] for r in v24.list_network_objects(self.plane)]
-        _code, text = self.manage("3", "1", "1", "", str(names.index("my-pc") + 1), "", "1", "2")
+        _code, text = self.manage("3", "1", "1", "", str(names.index("my-pc") + 1), "", "1", "1", "2")
         self.assertIn("Destination : db-server", text)
         self.assertIn("db runs on another machine, db-server", text)
         self.assertEqual([self.evaluate(s, "10.0.0.5", 5432) for s in ("198.51.100.7", "198.51.100.8")], ["ALLOW", "DENY"], text)
@@ -579,7 +579,7 @@ class WhoMayConnect(Enrollment):
         self.host()
         ManagedHost.port_service(self, "ssh", 2222, "p1")
         source = str(len(v24.list_network_objects(self.plane)) + 1)
-        text = self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "3", "2")[1]
+        text = self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "1", "3", "2")[1]
         self.assertNotIn("With this first Rule the Server applies access rules", text)
         self.assertIn("the access rules are ignored; effective access is ALLOW", text)
 
@@ -588,7 +588,7 @@ class WhoMayConnect(Enrollment):
         ManagedHost.port_service(self, "ssh", 2222, "p1")
         source = str(len(v24.list_network_objects(self.plane)) + 1)
         before = self.state()
-        _code, text = self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "3", "2")
+        _code, text = self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "1", "3", "2")
         self.assertEqual((self.state(), self.evaluate("198.51.100.7")), (before, "DENY"), text)
         self.assertIsNone(self.plane.get_object("my-pc"))
 
@@ -597,7 +597,7 @@ class WhoMayConnect(Enrollment):
         self.host()
         ManagedHost.port_service(self, "ssh", 2222, "p1")
         source = str(len(v24.list_network_objects(self.plane)) + 1)
-        self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "1", "2")
+        self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "1", "1", "2")
         self.host("test01", "d" * 32)
         row = {"client_id": "d" * 32, "target_mode": "self", "target_host": "127.0.0.1", "target_port": 2222}
         self.assertEqual(setup._service_access(self.plane, row)[1], "nobody")
@@ -673,7 +673,7 @@ class ManagedHost(Guided):
     def test_add_a_port_service_with_its_service_object_in_one_review(self):
         self.host()
         # Add, SSH on 2222, name, Apply; Done
-        code, text = self.run_host(["1", "1", "2222", "", "", "1", "9"])
+        code, text = self.run_host(["1", "1", "2222", "", "", "1", "10"])
         self.assertEqual(code, 0, text)
         request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
         desired = json.loads(request["desired_json"])
@@ -683,15 +683,15 @@ class ManagedHost(Guided):
     def test_web_service_gets_a_hostname_and_cancel_leaves_nothing_behind(self):
         self.host()
         before = [r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")]
-        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "4", "9"])
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "4", "10"])
         self.assertIn("test01-https." + DOMAIN, text)
         self.assertEqual([r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")], before)
-        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "1", "9"])
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "1", "10"])
         record = v24.pending_web_managed_record(self.plane, MACHINE, "https")
         self.assertIsNotNone(record, text)
         self.assertEqual(record["public_hostname"], "test01-https." + DOMAIN)
         # Delete it again; the menu shows it and asks
-        code, text = self.run_host(["5", "1", "y", "9"])
+        code, text = self.run_host(["5", "1", "y", "10"])
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
 
     def test_the_lists_of_the_server_say_who_refuses_an_ssh_login(self):
@@ -728,7 +728,7 @@ class ManagedHost(Guided):
     def test_a_web_service_on_a_port_is_an_explicit_choice(self):
         self.host()
         # Add, HTTP on 8080, name, on the host itself; on a Port; Apply; Done
-        code, text = self.run_host(["1", "2", "8080", "", "", "2", "1", "9"])
+        code, text = self.run_host(["1", "2", "8080", "", "", "2", "1", "10"])
         self.assertEqual(code, 0, text)
         request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
         self.assertEqual((request["name"], json.loads(request["desired_json"])["service"]), ("http", "http-8080"))
@@ -803,14 +803,14 @@ class ManagedHost(Guided):
         opened()
         url = "http://portal." + DOMAIN
         # Look and leave both.
-        code, text = self.run_host(["4", "1", "3", "9"])
+        code, text = self.run_host(["4", "3", "10"])
         self.assertEqual(code, 0, text)
         self.assertIn("also %s (move not finished)" % url, text)
         self.assertIn("withdraw the hostname", next(line for line in text.splitlines() if "1) Finish" in line))
         self.assertIn("keep the hostname", next(line for line in text.splitlines() if "2) Cancel" in line))
         self.assertNotIn("https://portal", text)
         # Cancel: the question and the answer name what goes and what stays, and that is what happens.
-        code, text = self.run_host(["4", "1", "2", "y", "9"])
+        code, text = self.run_host(["4", "2", "y", "10"])
         self.assertIn("Close Port 6081 again? %s stays" % url, text)
         self.assertIn("web keeps %s." % url, text)
         self.assertNotIn("published on Port 6081 only", text)
@@ -819,7 +819,7 @@ class ManagedHost(Guided):
         self.plane.conn.execute("DELETE FROM managed_remote_service_requests")
         opened()
         with mock.patch.object(web, "verify_port", return_value={"state": drlink_web_check.VERIFIED, "detail": "ok"}):
-            code, text = self.run_host(["4", "1", "1", "9"])
+            code, text = self.run_host(["4", "1", "10"])
         self.assertIn("web keeps Port 6081. portal.%s is withdrawn." % DOMAIN, text)
         self.assertNotIn("is released", text)
         self.assertNotIn("p1", web.moving(self.plane))
@@ -838,7 +838,7 @@ class ManagedHost(Guided):
         self.port_service("web", 8081, "p1")
         ask = drlink_server_setup._ask_choice
         for shown, now in (("port", "hostname"), ("hostname", "port")):
-            for answers in (["4", "1", "1", "9"], ["4", "1", "2", "y", "9"]):
+            for answers in (["4", "1", "10"], ["4", "2", "y", "10"]):
                 with self.subTest(shown=shown, answers=answers):
                     record(shown)
 
@@ -860,28 +860,81 @@ class ManagedHost(Guided):
         self.port_service("web", 8080, "p1")
         hostname = web.start_move(self.plane, MACHINE, "web")["hostname"]
         # Nothing can be deleted now. The answer says why, not only that.
-        code, text = self.run_host(["5", "9"])
+        code, text = self.run_host(["5", "10"])
         self.assertEqual(code, 0, text)
         self.assertIn("web: being moved from its Port to %s" % hostname, text)
         self.assertIn("Finish or cancel the move first", text)
         self.assertIn("set managed-host test01 remote-service web move cancel", text)
         # Beside another service it is still named, and cannot be chosen.
         self.port_service("other", 8081, "p2")
-        code, text = self.run_host(["5", "2", "0", "9"])
+        code, text = self.run_host(["5", "2", "0", "10"])
         self.assertIn("web: being moved from its Port to %s" % hostname, text)
         self.assertIn("Invalid selection", text)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0], 0)
         self.assertIn("p1", web.moving(self.plane))
         # Without a move the list says nothing about one, and offers both.
         web.cancel_move(self.plane, MACHINE, "web")
-        code, text = self.run_host(["5", "0", "9"])
+        code, text = self.run_host(["5", "0", "10"])
         self.assertNotIn("being moved", text)
         self.assertRegex(text, r"2\) web")
+
+    def test_a_finished_move_is_not_asked_for_again(self):
+        """After the Port was released the same entry still asked to choose a service and answered with an ERROR."""
+        import drlink_web_publication as web
+
+        self.host()
+        self.port_service("web", 8081, "p1")
+        begin, finish = "4) Move a web service from its Port to a hostname", "4) Finish or cancel the move of web"
+        code, text = self.run_host(["10"])
+        self.assertIn(begin, text)
+        hostname = web.start_move(self.plane, MACHINE, "web")["hostname"]
+        # Only a move that was begun is there to finish, and it is named.
+        code, text = self.run_host(["4", "3", "10"])
+        self.assertIn(finish, text)
+        self.assertNotIn(begin, text)
+        self.assertIn("web answers on its Port and as https://" + hostname, text)
+        # Another one can be begun meanwhile.
+        self.port_service("other", 8082, "p2")
+        code, text = self.run_host(["4", "2", "0", "10"])
+        self.assertIn("2) Move another web service from its Port to a hostname", text)
+        self.assertIn("Which web service with a Port?", text)
+        self.plane.conn.execute("UPDATE published_services SET released=1 WHERE id='p2'")
+        # Decided, and the Agent is still at it: nothing to choose.
+        record = json.loads(self.plane.conn.execute("SELECT value FROM system_meta WHERE key=?", (web.MIGRATION_KEY + "p1",)).fetchone()[0])
+        self.plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?", (json.dumps({**record, "state": "FINISHING"}), web.MIGRATION_KEY + "p1"))
+        self.plane.conn.commit()
+        code, text = self.run_host(["4", "10"])
+        self.assertIn("there is nothing left to do here", text)
+        # Done: the entry says what is there, and it is no error.
+        self.plane.conn.execute("DELETE FROM system_meta WHERE key=?", (web.MIGRATION_KEY + "p1",))
+        self.plane.conn.execute("UPDATE published_services SET publication_mode='fqdn',public_port=NULL,enabled=0,public_hostname=? WHERE id='p1'", (hostname,))
+        self.plane.conn.commit()
+        code, text = self.run_host(["4", "10"])
+        self.assertEqual(code, 0, text)
+        self.assertIn(begin, text)
+        self.assertIn("Nothing to move.", text)
+        self.assertRegex(text, r"web .*published by hostname already; it has no Port")
+        self.assertNotIn("ERROR", text)
+
+    def test_the_groups_step_ends_in_the_menu_of_the_host(self):
+        """After a group was made and the host added, only "0) Back" led out of the groups."""
+        self.host()
+        with mock.patch("drlink_ai_access_setup._group_tool") as tool, \
+                mock.patch.object(v24, "list_ai_managed_host_groups", side_effect=[{}, {"grp_00000001": "lab"}]):
+            code, text = self.run_host(["6", "1", "1", "lab", "10"])
+        self.assertEqual(code, 0, text)
+        self.assertEqual([call.args[1] for call in tool.call_args_list], ["create", "add-member"])
+        after = text.split("is in group lab.")[1]
+        self.assertIn("Manage test01", after)
+        self.assertNotIn("Groups of test01", after)
+        # Nothing chosen: Done leads back as well.
+        code, text = self.run_host(["6", "3", "10"])
+        self.assertIn("3) Done", text)
 
     def test_choose_the_host_from_a_list_and_leave(self):
         self.host()
         self.host("test02", "c" * 32)
-        code, text = self.run_host(["2", "9"], host=None)
+        code, text = self.run_host(["2", "10"], host=None)
         self.assertEqual(code, 0)
         self.assertIn("Managed Host: test02", text)
 

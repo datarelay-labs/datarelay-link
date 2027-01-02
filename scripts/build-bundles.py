@@ -87,6 +87,7 @@ files=[
  'lib/drlink_expiry_relay.py',
  'lib/drlink_backup_seal.py',
  'lib/drlink_execution_exceptions.py',
+ 'lib/drlink_execution_accounts.py',
  'lib/drlink_ai_access_setup.py',
  'lib/drlink_ai_readiness.py',
  'lib/drlink_server_setup.py',

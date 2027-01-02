@@ -1193,7 +1193,7 @@ def domain_help(topic, role):
             "AI Identity authentication is separate from AI Access authorization.\n"
             "Display name alone is not a verified identity.\n\n"
             "Lifecycle:\n"
-            "  1. Configure MCP Server connectivity and approve execution on each target host with system execution configure\n"
+            "  1. Configure MCP Server connectivity and approve an account for AI commands on each target host with set managed-host\n"
             "  2. Connect and authenticate an AI Identity\n"
             "  3. Choose built-in permissions, or a custom Permission Object / Permission Group\n"
             "  4. Create an AI Access Rule binding Identity → Destination → Permission\n"
@@ -1976,8 +1976,8 @@ WORKFLOWS = (
             "show ai-access",
             "show ai-access-log",
         ),
-        "Authenticate the AI Identity, approve execution on the target host with system execution "
-        "configure, then save the Access Rule. test ai-access evaluates saved policy/readiness only; "
+        "Authenticate the AI Identity, approve an account for AI commands on the target host with "
+        "set managed-host, then save the Access Rule. test ai-access evaluates saved policy/readiness only; "
         "run an authenticated MCP operation to verify live behavior and inspect show ai-access-log. "
         "Destinations include server:self, managed-hosts:trusted, an individual Managed Host, or a Managed Host Group. Built-in permission profiles or custom Permission Objects/Groups are supported.",
         "server",
@@ -2151,7 +2151,7 @@ NAVIGATION_TREE = {
         ("client_sys_proxy", "Proxy", "Show the proxy that this Agent uses to reach the Server.", "command", "show proxy"),
         ("client_sys_proxy_set", "Set proxy", "Use an HTTP proxy to reach the Server; the connection restarts.", "command", "set proxy"),
         ("client_sys_proxy_unset", "Remove proxy", "Reach the Server without a proxy; the connection restarts.", "command", "unset proxy"),
-        ("client_sys_execution", "Local execution approval", "Which accounts of this host AI commands may use; approve, change or withdraw.", "command", "system execution"),
+        ("client_sys_execution", "AI execution on this host", "What the Server approved for AI commands here; stop them on this host, or lift that stop.", "command", "system execution"),
         ("client_sys_support", "Support Bundle", "Collect diagnostic information for support.", "command", "system support-bundle"),
         ("client_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         (

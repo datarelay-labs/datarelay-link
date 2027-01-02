@@ -45,7 +45,7 @@ class AccountRoleWording(unittest.TestCase):
             finally:
                 plane.close()
         text = "".join(io.out)
-        for needle in ("Installer account", "Host-approved accounts", "AI Access allowed accounts"):
+        for needle in ("Installer account", "Approved accounts", "AI Access allowed accounts"):
             self.assertIn(needle, text)
         self.assertIn("root only when both", text)
         self.assertIn("never escalates", text)
@@ -54,7 +54,7 @@ class AccountRoleWording(unittest.TestCase):
         import drlink_v24_wizard as wizard
         from drlink_control_plane import ControlPlane
         with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(wizard, "_local_execution_record", return_value=("agent", None)), \
+                mock.patch.object(wizard, "_local_execution_record", return_value=("server", None)), \
                 mock.patch.object(wizard.sys, "stdin", io_module.StringIO()), \
                 mock.patch.object(wizard.sys, "stdout", io_module.StringIO()) as out:
             plane = ControlPlane(directory)
@@ -83,13 +83,13 @@ class AccountRoleWording(unittest.TestCase):
     def test_system_execution_help_names_the_three_accounts(self):
         entry = _catalog_entry(["system", "execution"])
         detail = entry["detail"].lower()
-        for needle in ("installer account", "host-approved", "ai access", "root"):
+        for needle in ("installer account", "approved on the server with set managed-host", "ai access", "root"):
             self.assertIn(needle, detail)
 
     def test_docs_define_the_three_accounts_once_each(self):
         for name in ("AI_ACCESS_MCP.md", "CLI_REFERENCE.md"):
             text = (ROOT / "docs" / name).read_text(encoding="utf-8")
-            for needle in ("installer account", "host-approved account", "AI-Access-allowed account",
+            for needle in ("installer account", "approved account", "AI-Access-allowed account",
                            "no automatic escalation"):
                 self.assertIn(needle, text, (name, needle))
 

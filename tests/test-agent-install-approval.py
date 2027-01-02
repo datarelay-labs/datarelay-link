@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Installing an Agent and approving an account for AI commands are two things.
+"""Installing an Agent asks nothing about AI commands: their accounts are approved on the Server.
 
 Regression: the last step of every Linux installation asked for the account while the installation
 still held its lock. In `curl … | sudo bash` the script is the standard input, and sudo-rs (Ubuntu
@@ -58,7 +58,7 @@ def in_terminal(argv, env, answer=b"", limit=60):
 
 
 @unittest.skipUnless(LINUX and shutil.which("flock"), "the Linux installation path")
-class TheQuestionComesAfterTheInstallation(unittest.TestCase):
+class AnInstallationEndsWithoutAQuestion(unittest.TestCase):
     """The real end of install-client.sh with its real lock; only the installation itself is a stand-in."""
 
     def setUp(self):
@@ -80,7 +80,7 @@ class TheQuestionComesAfterTheInstallation(unittest.TestCase):
                              'printf "QUESTION "; read -r x; echo "ANSWER=[$x]"\nexit "${TOOL_RC:-0}"\n')
         self.tool.chmod(0o755)
         self.stand_in = self.dir / "stand-in.sh"
-        self.installs('echo "INSTALLED follows=${_DRLINK_EXECUTION_STEP_FOLLOWS:-no}"; _DRLINK_ENROLLED_NOW=1')
+        self.installs('echo "INSTALLED held=${_DRLINK_INSTALL_LOCK_HELD:-no}"')
 
     def installs(self, script):
         self.stand_in.write_text(script + "\n")
@@ -91,44 +91,26 @@ class TheQuestionComesAfterTheInstallation(unittest.TestCase):
                            {**clean, "DRLINK_HOST_ROLE_LOCK_FILE": str(self.lock), "STAND_IN": str(self.stand_in),
                             "TERM": "xterm", **env}, answer)
 
-    def test_a_person_with_an_enrollment_code_is_asked_after_the_lock_is_free(self):
-        status, shown = self.run_installer('bash "$1"', b"3\r")
-        self.assertEqual(status, 0, shown)
-        self.assertIn("INSTALLED follows=1", shown)
-        self.assertIn("LOCK_FREE\nASKED system execution step=install held=no", shown)
-        self.assertIn("ANSWER=[3]", shown)
-
-    def test_a_zero_touch_enrollment_never_asks_and_ends(self):
-        for name, value in (("FRP_ZERO_TOUCH", "1"), ("FRP_BOOTSTRAP_LOCATOR", "abcdefgh")):
+    def test_no_enrollment_asks_anything(self):
+        """Guided or Zero-Touch, with a terminal or without: the approval of an account is no step of a host."""
+        for env in ({}, {"FRP_ZERO_TOUCH": "1"}, {"FRP_BOOTSTRAP_LOCATOR": "abcdefgh"}):
             # The last one is a job in the background of the terminal, as sudo-rs runs a piped command.
             for command in ('bash "$1"', 'true | bash "$1"', 'set -m; true | bash "$1" & wait $!'):
-                with self.subTest(env=name, command=command):
-                    status, shown = self.run_installer(command, **{name: value})
+                with self.subTest(env=env, command=command):
+                    status, shown = self.run_installer(command, **env)
                     self.assertEqual(status, 0, shown)
-                    self.assertIn("INSTALLED follows=no", shown)
+                    self.assertIn("INSTALLED held=1", shown)
                     self.assertNotIn("ASKED", shown)
 
-    def test_a_script_on_standard_input_is_never_asked(self):
-        status, shown = self.run_installer('true | bash "$1"')
-        self.assertEqual(status, 0, shown)
-        self.assertNotIn("ASKED", shown)
-
-    def test_only_a_completed_enrollment_asks(self):
-        self.installs("echo REPAIRED")
-        status, shown = self.run_installer('bash "$1"')
-        self.assertEqual((status, "ASKED" in shown), (0, False), shown)
+    def test_the_result_of_the_installation_is_kept(self):
         self.installs("echo REFUSED; return 1")
         status, shown = self.run_installer('bash "$1"')
         self.assertEqual((status, "ASKED" in shown), (1, False), shown)
 
-    def test_the_installation_itself_holds_no_question_about_the_account(self):
-        done = subprocess.run(["bash", "-c", ". ./install-client.sh; declare -f frp_client_main"], cwd=ROOT,
-                              capture_output=True, text=True, timeout=60, env={**os.environ, "FRP_CLIENT_SOURCED": "1"})
-        self.assertIn("frp_client_existing_install_message", done.stdout, done.stderr)
-        self.assertNotIn("offer_local_execution", done.stdout)
-        self.assertNotIn("DRLINK_EXECUTION_STEP=install", done.stdout)
-        # What the stand-in of the other tests does, the real installation does as its last two steps.
-        self.assertRegex(done.stdout, r"print_agent_state;\s+_DRLINK_ENROLLED_NOW=1")
+    def test_nothing_in_the_installer_reads_an_answer_about_ai_commands(self):
+        text = (ROOT / "install-client.sh").read_text(encoding="utf-8")
+        for gone in ("offer_local_execution", "DRLINK_EXECUTION_STEP", "drlink system execution", "Permission denied"):
+            self.assertNotIn(gone, text)
 
     def test_a_question_below_a_job_in_the_background_would_stop_it(self):
         """The other tests can fail: this is what the installation did before."""
@@ -137,19 +119,6 @@ class TheQuestionComesAfterTheInstallation(unittest.TestCase):
                                     {**os.environ, "STAND_IN": str(self.stand_in)}, limit=4)
         self.assertIn("ASKS", shown)
         self.assertNotIn("ENDED", shown)
-
-    def test_variables_of_the_caller_do_not_bring_the_question_back(self):
-        old = {"_DRLINK_EXECUTION_STEP_FOLLOWS": "1", "_DRLINK_ENROLLED_NOW": "1"}
-        status, shown = self.run_installer('true | bash "$1"', FRP_ZERO_TOUCH="1", **old)
-        self.assertEqual((status, "ASKED" in shown), (0, False), shown)
-        self.installs("echo REPAIRED")
-        status, shown = self.run_installer('bash "$1"', **old)
-        self.assertEqual((status, "ASKED" in shown), (0, False), shown)
-
-    def test_an_unfinished_approval_does_not_fail_the_installation(self):
-        status, shown = self.run_installer('bash "$1"', b"\r", TOOL_RC="1")
-        self.assertEqual(status, 0, shown)
-        self.assertIn("The approval for AI commands is not finished. Run: sudo drlink system execution", shown)
 
     def test_a_second_installation_is_refused_while_the_first_one_runs(self):
         with open(self.lock, "w") as held:
@@ -160,55 +129,53 @@ class TheQuestionComesAfterTheInstallation(unittest.TestCase):
         self.assertNotIn("ASKED", shown)
 
 
+@unittest.skipUnless(LINUX, "Linux screen")
 class TheCompletionScreen(unittest.TestCase):
-    GUIDE = "\nTo allow AI commands on this host:\n  sudo drlink system execution\n"
+    """What is installed, whether the Server answers, the addresses, and how to stop or remove the Agent. Nothing else."""
+    CONNECTED = "Data Relay Link\nServer          : Connected\n"
+    END = ("\nRemote access and AI execution of this host are managed on the Server.\n\n"
+           "Stop the Agent   : sudo drlink system pause     (start it again: sudo drlink system resume)\n"
+           "Remove the Agent : sudo drlink system uninstall\n")
 
-    def shown(self, status, approval, **env):
+    def shown(self, status, services=(), alias="", web=(), **env):
         with tempfile.TemporaryDirectory() as tmp:
             tool = Path(tmp, "drlink")
-            tool.write_text('#!/bin/bash\n[ -t 0 ] && echo TERMINAL\ncase "$*" in\n"show status") cat "$0.status";;\n'
-                            '"system execution status") cat "$0.approval";;\nesac\n')
+            tool.write_text('#!/bin/bash\n[ -t 0 ] && echo TERMINAL\ncase "$*" in\n"show status") cat "$0.status";;\nesac\n')
             tool.chmod(0o755)
             Path(tmp, "drlink.status").write_text(status)
-            Path(tmp, "drlink.approval").write_text(approval)
+            Path(tmp, "services").write_text(json.dumps(list(services)))
+            Path(tmp, "meta").write_text(json.dumps({"web_services": list(web)}))
             done = subprocess.run(["bash", "-c", '. ./install-client.sh; frp_client_path() { echo "$TOOL"; }\n'
-                                   'sleep() { SECONDS=$((SECONDS + 10)); }\nprint_agent_state'], cwd=ROOT,
-                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                                   'sleep() { SECONDS=$((SECONDS + 10)); }\nprint_complete link.example "$1/services" "$2" "$1/meta"',
+                                   "x", tmp, alias], cwd=ROOT, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                                   env={**{k: v for k, v in os.environ.items() if not k.startswith(("FRP_", "_DRLINK_"))},
                                        "FRP_CLIENT_SOURCED": "1", "TOOL": str(tool), **env})
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    CONNECTED = "Data Relay Link\nServer          : Connected\n"
+    SERVICES = ({"name": "ssh", "preset": "ssh", "local_ip": "127.0.0.1", "local_port": 22, "remote_port": 6000},
+                {"name": "intranet", "preset": "http", "local_ip": "127.0.0.1", "local_port": 80, "remote_port": 6001},
+                {"name": "off", "preset": "http", "remote_port": 6002, "enabled": False})
 
-    @unittest.skipUnless(LINUX, "Linux screen")
-    def test_a_new_host(self):
-        self.assertEqual(self.shown(self.CONNECTED, "Current approval: not configured\n"),
-                         "Agent installation: Complete\nRegistration: Connected\nAI execution: Not approved\n" + self.GUIDE)
-        self.assertIn("Registration: Connected\n", self.shown(
-            "Server          : Management connected; no enabled relay services\n", "Current approval: not configured\n"))
+    def test_the_whole_screen(self):
+        expected = ("\nData Relay Link Agent setup complete.\n\nAgent  : Installed\nServer : Connected\n\nRemote Services\n"
+                    "  ssh       ssh -p 6000 <username>@link.example\n  intranet  http://link.example:6001\n" + self.END)
+        for zero_touch in ("0", "1"):       # the same end for both kinds of enrollment
+            self.assertEqual(self.shown(self.CONNECTED, self.SERVICES, FRP_ZERO_TOUCH=zero_touch), expected)
 
-    @unittest.skipUnless(LINUX, "Linux screen")
-    def test_an_existing_approval_is_shown_as_it_is(self):
-        shown = self.shown(self.CONNECTED, "Current approval: approved\nDefault: aella; Accounts: aella, ops\n")
-        self.assertIn("AI execution: Approved (aella, ops)\n", shown)
-        self.assertNotIn("To allow", shown)
-        shown = self.shown(self.CONNECTED, "Current approval: approved, but refused now\nDefault: aella; Accounts: aella\n")
-        self.assertIn("AI execution: Approved earlier (aella), refused now because the account changed\n" + self.GUIDE, shown)
-        self.assertIn("AI execution: Not approved (withdrawn)\n" + self.GUIDE,
-                      self.shown(self.CONNECTED, "Current approval: withdrawn\n"))
-        self.assertIn("AI execution: Unknown. Check it:", self.shown(self.CONNECTED, ""))
+    def test_a_host_without_services_and_names_of_its_own(self):
+        self.assertIn("\nRemote Services\n  none\n" + self.END, self.shown(self.CONNECTED))
+        web = [{"name": "web", "scheme": "https", "hostname": "web.link.example"}, {"name": "portal", "error": "no certificate."}]
+        shown = self.shown(self.CONNECTED, self.SERVICES[:1], "access.example", web)
+        self.assertIn("  ssh     ssh -p 6000 <username>@access.example\n  web     https://web.link.example\n"
+                      "  portal  not published: no certificate. Continue on the Server: sudo drlink set managed-host\n"
+                      "  The Server is also reached as link.example.\n", shown)
 
-    @unittest.skipUnless(LINUX, "Linux screen")
     def test_a_registration_that_is_not_connected_is_not_called_connected(self):
-        shown = self.shown("Server          : Disconnected\n", "Current approval: not configured\n")
-        self.assertIn("Registration: Complete, not connected yet (Disconnected). Check it: sudo drlink show status\n", shown)
-        self.assertIn("(no answer)", self.shown("", "Current approval: not configured\n"))
-
-    @unittest.skipUnless(LINUX, "Linux screen")
-    def test_the_guide_is_left_out_when_the_question_follows(self):
-        shown = self.shown(self.CONNECTED, "Current approval: not configured\n", _DRLINK_EXECUTION_STEP_FOLLOWS="1")
-        self.assertTrue(shown.endswith("AI execution: Not approved\n"), shown)
+        self.assertIn("Server : Registered, not connected yet (Disconnected). Check it: sudo drlink show status\n",
+                      self.shown("Server          : Disconnected\n"))
+        self.assertIn("(no answer)", self.shown(""))
+        self.assertIn("Server : Connected\n", self.shown("Server          : Management connected; no enabled relay services\n"))
 
 
 class AnAnswerBelongsToOneEnrollment(unittest.TestCase):
@@ -268,13 +235,10 @@ class AnAnswerBelongsToOneEnrollment(unittest.TestCase):
             self.save("", None)
         self.assertIsNone(json.loads(self.state.read_text())["execution_identity"]["profile"])
 
-    def test_the_wizard_binds_its_answer_to_the_enrollment_it_showed(self):
-        token = runtime.agent_enrollment_token(self.root)
-        with patch.object(runtime, "persist_approved_agent_execution") as saved:
-            _load, persist, _error = wizard._local_execution_store("agent", self.root)
-            self.key.write_text("second enrollment")
-            persist(self.root, expected_generation=0, default=None, accounts=None, reviewed_profile=None)
-        self.assertEqual(saved.call_args.kwargs["expected_enrollment"], token)
+    def test_a_host_stores_no_approval_of_its_own(self):
+        _load, persist, error = wizard._local_execution_store("agent", self.root)
+        with self.assertRaisesRegex(error, "approved on the Server: sudo drlink set managed-host"):
+            persist(self.root, expected_generation=0, default="root", accounts={"root": {}}, reviewed_profile=None)
 
 
 if __name__ == "__main__":

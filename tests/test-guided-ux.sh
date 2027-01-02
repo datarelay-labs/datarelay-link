@@ -197,21 +197,18 @@ cat >"$WORKDIR/done-services.json" <<'EOF'
 [{"id":"ssh","name":"SSH","preset":"ssh","local_ip":"127.0.0.1","local_port":22,"remote_port":6002}]
 EOF
 print_complete "203.0.113.10" "$WORKDIR/done-services.json" >"$WORKDIR/complete.out"
-need "$WORKDIR/complete.out" 'Data Relay Link Installation Complete' 'complete header'
-need "$WORKDIR/complete.out" 'Your Data Relay Link Agent is running successfully' 'success line'
-need "$WORKDIR/complete.out" 'Local target : 127.0.0.1:22' 'complete target'
-need "$WORKDIR/complete.out" 'Public port  : 6002' 'complete public'
+need "$WORKDIR/complete.out" 'Data Relay Link Agent setup complete.' 'complete header'
+need "$WORKDIR/complete.out" 'Agent  : Installed' 'agent state'
 need "$WORKDIR/complete.out" 'ssh -p 6002 <username>@203.0.113.10' 'complete ssh'
-need "$WORKDIR/complete.out" 'sudo drlink' 'complete drlink'
-need "$WORKDIR/complete.out" 'sudo drlink' 'complete manage'
-need "$WORKDIR/complete.out" 'sudo drlink show status' 'complete status'
-need "$WORKDIR/complete.out" 'sudo drlink system info' 'complete info'
+need "$WORKDIR/complete.out" 'are managed on the Server' 'who manages it'
+need "$WORKDIR/complete.out" 'sudo drlink system pause' 'how to stop it'
+need "$WORKDIR/complete.out" 'sudo drlink system uninstall' 'how to remove it'
 pass "installation complete screen"
 
 # The name for people first, the address of the Server as the way that always works.
 print_complete "203.0.113.10" "$WORKDIR/done-services.json" "access.example.com" >"$WORKDIR/complete-name.out"
 need "$WORKDIR/complete-name.out" 'ssh -p 6002 <username>@access.example.com' 'preferred host'
-need "$WORKDIR/complete-name.out" 'ssh -p 6002 <username>@203.0.113.10' 'fallback host'
+need "$WORKDIR/complete-name.out" 'also reached as 203.0.113.10' 'fallback host'
 pass "FRESH_INSTALL_OUTPUT_MATCHES_INFO"
 
 echo

@@ -352,7 +352,7 @@
      "WizardDraftFidelity.test_new_rule_still_defaults_to_enabled",
      "WizardDraftFidelity.test_abandoned_inline_object_is_not_committed",
      "WizardDraftFidelity.test_inline_object_that_stays_selected_is_still_created",
-     "WizardDraftFidelity.test_expiry_is_an_optional_field_in_the_edit_path_only",
+     "WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing",
      "WizardDraftFidelity.test_existing_expiry_is_kept_on_enter_and_cleared_by_never",
      "WizardDraftFidelity.test_invalid_expiry_stays_on_the_step_and_changes_nothing",
      "WizardDraftFidelity.test_inline_service_object_never_replaces_an_existing_definition",
@@ -360,7 +360,7 @@
      "WizardDraftFidelity.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
     ]
    },
-   "expect": "FAIL: WizardDraftFidelity.test_enter_at_enabled_keeps_a_disabled_rule_disabled|FAIL: WizardDraftFidelity.test_abandoned_inline_object_is_not_committed|FAIL: WizardDraftFidelity.test_inline_object_that_stays_selected_is_still_created|FAIL: WizardDraftFidelity.test_expiry_is_an_optional_field_in_the_edit_path_only|FAIL: WizardDraftFidelity.test_existing_expiry_is_kept_on_enter_and_cleared_by_never|FAIL: WizardDraftFidelity.test_invalid_expiry_stays_on_the_step_and_changes_nothing|FAIL: WizardDraftFidelity.test_inline_service_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity.test_inline_network_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
+   "expect": "FAIL: WizardDraftFidelity.test_enter_at_enabled_keeps_a_disabled_rule_disabled|FAIL: WizardDraftFidelity.test_abandoned_inline_object_is_not_committed|FAIL: WizardDraftFidelity.test_inline_object_that_stays_selected_is_still_created|FAIL: WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing|FAIL: WizardDraftFidelity.test_existing_expiry_is_kept_on_enter_and_cleared_by_never|FAIL: WizardDraftFidelity.test_invalid_expiry_stays_on_the_step_and_changes_nothing|FAIL: WizardDraftFidelity.test_inline_service_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity.test_inline_network_object_never_replaces_an_existing_definition|FAIL: WizardDraftFidelity.test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit"
   },
   {
    "id": "F-06",
@@ -1018,11 +1018,11 @@
    "tests": [
     "tests/test-agent-install-approval.py"
    ],
-   "expect": "FAIL: TheQuestionComesAfterTheInstallation.test_the_installation_itself_holds_no_question_about_the_account",
-   "note": "The installation asked for the account while it held its lock; below sudo-rs the enrollment never ended",
+   "expect": "FAIL: AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands",
+   "note": "The installation asked for the account while it held its lock; below sudo-rs the enrollment never ended. Since the owner decision of 2027-01-02 an installation asks nothing about AI commands at all",
    "selectors": {
     "tests/test-agent-install-approval.py": [
-     "TheQuestionComesAfterTheInstallation.test_the_installation_itself_holds_no_question_about_the_account"
+     "AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands"
     ]
    }
   },
@@ -1033,11 +1033,11 @@
    "tests": [
     "tests/test-agent-install-approval.py"
    ],
-   "expect": "FAIL: TheQuestionComesAfterTheInstallation.test_a_person_with_an_enrollment_code_is_asked_after_the_lock_is_free",
-   "note": "The lock is free before a person is asked",
+   "expect": "FAIL: AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands",
+   "note": "The lock is free before a person is asked. Since the owner decision of 2027-01-02 an installation asks nothing about AI commands at all",
    "selectors": {
     "tests/test-agent-install-approval.py": [
-     "TheQuestionComesAfterTheInstallation.test_a_person_with_an_enrollment_code_is_asked_after_the_lock_is_free"
+     "AnInstallationEndsWithoutAQuestion.test_nothing_in_the_installer_reads_an_answer_about_ai_commands"
     ]
    }
   },
@@ -1150,16 +1150,8 @@
    "id": "UAT-16-wrong-machine-named-for-the-login",
    "class": "C1",
    "fix": "08bd0ae3",
-   "tests": [
-    "tests/test-install-precautions.py"
-   ],
-   "expect": "FAIL: AgentHost.test_the_end_of_an_enrollment_names_the_machine_that_checks_the_login",
    "note": "The end of an enrollment names the machine that an SSH service leads to",
-   "selectors": {
-    "tests/test-install-precautions.py": [
-     "AgentHost.test_the_end_of_an_enrollment_names_the_machine_that_checks_the_login"
-    ]
-   }
+   "waiver": "Owner decision 2027-01-02: the end of an enrollment shows state, addresses and the commands to stop and remove the Agent, and no longer explains who refuses a login. The verifier went with that text; docs/TROUBLESHOOTING.md and the lists of the Server explain it (tests/test-guided-server-setup.py, ManagedHost.test_the_lists_of_the_server_say_who_refuses_an_ssh_login)."
   },
   {
    "id": "UAT-17-command-inside-the-menu",

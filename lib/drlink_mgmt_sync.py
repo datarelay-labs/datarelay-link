@@ -1364,6 +1364,8 @@ def report_agent_lifecycle_on_server(
     if remote_service_results is not None:
         body["remote_service_results"] = remote_service_results
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
+    if "execution_policy" in response and not _load_response_mac(root):
+        del response["execution_policy"]  # nothing proved that it came from the Server
     if "epoch_v1" in response.get("remote_service_negotiated", []):
         epoch = response.get("server_epoch")
         requests = response.get("remote_service_requests")
@@ -3292,7 +3294,10 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     if not plane.refresh_agent_lifecycle(machine_id, state):
         raise MgmtAuthError("unknown Managed Host")
     plane.record_agent_platform(machine_id, (body or {}).get("platform"))
-    plane.record_agent_execution(machine_id, (body or {}).get("execution"))
+    public = auth.client.get("mgmt_pubkey")
+    plane.record_agent_execution(
+        machine_id, (body or {}).get("execution"),
+        enrollment=hashlib.sha256(public.encode("utf-8")).hexdigest() if isinstance(public, str) and public else None)
     client = plane.conn.execute(
         "SELECT agent_heartbeat_at, agent_lifecycle_state FROM clients WHERE id = ?",
         (machine_id,),
@@ -3341,6 +3346,14 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "server_epoch": (requests[0]["epoch"] if requests else v24.current_server_epoch(plane))
                         if "epoch_v1" in negotiated else None,
     }
+
+    # Additive: what an administrator of this Server decided about AI execution on this host. Only a
+    # MAC-authenticated answer carries it, and it is repeated until the Agent reports the result.
+    if state == "connected" and auth.client.get("mgmt_mac_key"):
+        from drlink_control_db import execution_policy_message
+        decision = execution_policy_message(plane.conn, machine_id)
+        if decision is not None:
+            result["execution_policy"] = decision
 
     # Additive: a token that changes whenever this Agent's web connection does.
     if state == "connected" and auth.client.get("mgmt_mac_key"):

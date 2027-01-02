@@ -107,7 +107,7 @@ class UpgradeTests(Base):
         waiting = self.enqueue()
         self.cutover()
         self.assertEqual(self.job(waiting), ("expired", "This host has no execution approval"))
-        with self.assertRaisesRegex(ControlPlaneError, "no execution approval.*update product.*execution configure"):
+        with self.assertRaisesRegex(ControlPlaneError, "no execution approval.*update product.*set managed-host"):
             self.enqueue()
         with self.assertRaisesRegex(ControlPlaneError, "account-bound"):
             self.claim()
@@ -252,7 +252,7 @@ class ExceptionTests(Base):
         for changes, reason in (({"account": ""}, "only as root"), ({"account": "nobody"}, "only as root"),
                                 ({"permissions": []}, "Choose permissions"), ({"permissions": ["everything"]}, "Choose permissions"),
                                 ({"days": 0}, "1 to 14"), ({"days": 15}, "1 to 14"), ({"host": "nowhere"}, "No Managed Host"),
-                                ({"host": "win-host"}, "own protected profile")):
+                                ({"host": "win-host"}, "needs no exception")):
             with self.subTest(changes), self.assertRaisesRegex(ControlPlaneError, reason):
                 self.approve(**changes)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM ai_execution_exceptions").fetchone()[0], 0)
