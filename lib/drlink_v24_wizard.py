@@ -1619,6 +1619,8 @@ def _expiry_after_choice(stored, choice: str):
 
 
 def _access_rule_before(plane: ControlPlane, rule, mode) -> dict:
+    import drlink_rule_expiry as rx
+
     view = plane._rule_view(rule)
     return {
         "Source": ", ".join(view.get("sources") or []) or "-",
@@ -1626,11 +1628,14 @@ def _access_rule_before(plane: ControlPlane, rule, mode) -> dict:
         "Service": v24._rule_service_public_name(plane, rule["id"]) or "-",
         "Enabled": "YES" if rule["enabled"] else "NO",
         "Mode": (mode or "").upper(),
+        **({"Expires": rx.format_expiry(_row_expires(rule))} if _expiry_applies(mode) else {}),
     }
 
 
 def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=None, target=None) -> int:
     """``target`` is (destination, service) of a new Rule that is about one Remote Service; both are not asked then."""
+    import drlink_rule_expiry as rx
+
     io = io or _io()
     plane_key = v24._plane_key(family)
     existing = plane._get_rule(plane_key, name)
@@ -1683,6 +1688,11 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
                 "Enabled": "YES" if enabled else "NO",
                 "Mode": (mode or "").upper(),
             }
+            ends, stored_end = _expiry_after_choice(_row_expires(existing), expires_choice), _row_expires(existing)
+            if _expiry_applies(mode):
+                # The remaining time of an unchanged end moves on; only another end is a change.
+                session.draft["Expires"] = (session.before["Expires"] if ends == stored_end and "Expires" in session.before
+                                            else rx.format_expiry(ends))
             reviewed_definitions = v24.review_definitions(plane, [
                 ("network", source), ("network", destination), ("service", service)])
             enforcement = pol.get("enforcement", True)
@@ -1713,7 +1723,7 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
                     "  %s" % effect,
                 ]
                 + _expiry_review_lines(
-                    _expiry_after_choice(_row_expires(existing), expires_choice), mode,
+                    ends, mode,
                     "set %s-access %s" % (plane_key, name),
                 ),
             )

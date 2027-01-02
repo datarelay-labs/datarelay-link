@@ -188,6 +188,14 @@ class WizardDraftFidelity(unittest.TestCase):
         rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "", "cancel"])
         self.assertIn("Keep the present setting: expires 2", text)
 
+    def test_the_review_of_an_edit_shows_a_change_of_the_end_only(self):
+        self._rule("exp-after")
+        rc, text = self._wizard("exp-after", ["ubuntu-prod", "lab", "ssh", "y", "24 hours", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertRegex(text, r"Before\n------\n(?:.+\n)*Expires : permanent\n\nAfter\n-----\nExpires : expires 2\S+ \(.* remaining\)\n\n1\) Apply")
+        rc, text = self._wizard("exp-after", ["ubuntu-prod", "lab", "ssh", "y", "", "cancel"])
+        self.assertRegex(text, r"Expires : expires 2.*\n\nAfter\n-----\n\n1\) Apply")
+
     def test_existing_expiry_is_kept_on_enter_and_cleared_by_never(self):
         import drlink_rule_expiry as rx
         self._rule("exp-keep", expires="24h")
