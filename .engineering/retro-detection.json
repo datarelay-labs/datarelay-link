@@ -1317,6 +1317,21 @@
      "WizardDraftFidelity.test_an_edit_shows_the_present_end_and_keeps_the_choice_through_the_review"
     ]
    }
+  },
+  {
+   "id": "UAT-16-after-without-the-end",
+   "class": "C1",
+   "fix": "514fd0dd",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_the_review_of_an_edit_shows_a_change_of_the_end_only",
+   "note": "The Review of an edit that changed only the end of a Rule showed an empty After",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_the_review_of_an_edit_shows_a_change_of_the_end_only"
+    ]
+   }
   }
  ]
 }
