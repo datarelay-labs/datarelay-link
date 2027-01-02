@@ -68,6 +68,29 @@ class CompletionInventoryTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(GRAMMAR.completion_candidates(line, "server", [], {}, [], inventory=inv), expected)
 
+    def test_a_rule_is_found_by_its_name_on_every_policy(self):
+        """show remote-access <RULE> worked and nothing said so: no candidate, no argument in Help, no example."""
+        inv = {"remote-access-rules": ["allow-lab", "block-x"], "internet-access-rules": ["web-out"], "ai-access-rules": ["allow-read"]}
+        for family, names in (("remote-access", ["allow-lab", "block-x"]), ("internet-access", ["web-out"]), ("ai-access", ["allow-read"])):
+            with self.subTest(family=family):
+                self.assertEqual(GRAMMAR.completion_candidates("show %s " % family, "server", [], {}, [], inventory=inv), names)
+                text = GRAMMAR.help_text(["show", family], "server")
+                self.assertIn("show %s [<RULE>]" % family, text)
+                self.assertRegex(text, r"\n  show %s [a-z]" % family)
+                self.assertEqual(GRAMMAR.match(["show", family, names[0]], "server")["status"], "ok")
+
+    def test_the_path_of_a_file_permission_is_offered(self):
+        inv = {"permission-objects": ["read-files"], "ai-principals": ["bot"], "objects": ["host"]}
+        line = "test ai-access source bot destination host permission read-files "
+        self.assertEqual(GRAMMAR.completion_candidates(line, "server", [], {}, [], inventory=inv), ["path"])
+        self.assertEqual(GRAMMAR.completion_candidates(line + "path ", "server", [], {}, [], inventory=inv), [])
+
+    def test_the_example_of_an_enrollment_is_an_id_that_the_command_takes(self):
+        text = GRAMMAR.help_text(["show", "enrollment"], "server")
+        self.assertRegex(text, r"\n  show enrollment [0-9a-f]{16}\n")
+        self.assertIn("show enrollments", text)
+        self.assertNotIn("enr_example", text)
+
     def test_nested_help_keeps_catalog_summaries_and_group_errors_show_property_usage(self):
         text = GRAMMAR.help_text(["system", "update"], "server")
         self.assertIn("Update Data Relay Link management software", text)

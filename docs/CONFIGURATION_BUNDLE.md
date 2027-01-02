@@ -55,6 +55,8 @@ From a shell, prefix the same command with `drlink` or `sudo drlink` as appropri
 
 There is no top-level public `apply` command.
 
+The usual way is export, edit, one review, apply. `test` and `diff` show the same plan (`diff` adds the result), so one of them is enough.
+
 Each of `test`, `diff`, and `apply` independently parses and validates the supplied document. A previous successful test or diff is never an authorization token for a later apply.
 
 ## 4. Server ConfigurationBundle

@@ -153,7 +153,11 @@ No Rules
 Effective access = DENY ALL
 ```
 
-Nobody can connect to a published service before somebody says who may. Publishing a service never changes that: the Review and `set managed-host <HOST>` say who reaches it now. "Who may connect to this host" in that menu makes a Rule for one service of the host; without a policy it starts one in the mode WHITELIST. The state of the whole Server is under `set server`, "Remote Access", in plain words: "Apply access rules" (`enforcement enforce`, or `enabled` after a stop), "Allow all connections (ignore Remote Access rules)" (`enforcement bypass`) and "Block all remote connections" (`disabled`).
+Nobody can connect to a published service before somebody says who may. Publishing a service never changes that: the Review and `set managed-host <HOST>` say who reaches it now. "Who may connect to this host" in that menu makes a Rule for one service of the host; without a policy it starts one in the mode WHITELIST. When Rules name that service already, it lists them with their source, destination and service, and offers to edit one of them before it offers a new one. A Rule applies to everything that it names, so an edited Rule can also change other services and hosts. The state of the whole Server is under `set server`, "Remote Access", and in the menu Remote Access, in the same words: "Apply access rules" (`enabled`), "Block all remote connections" (`disabled`) and "Allow all connections (ignore access rules)" (`enforcement bypass`). `[current]` marks the present one, and a number means the same in every state.
+
+The Wizard of a Rule shows what each Object stands for: an address, a CIDR range, "All IPv4 addresses (0.0.0.0/0)", an FQDN (its address is not looked up there), a Managed Host with its OS hostname, a port, or the members of a Group. Its Review says what this Rule does, and apart from that what applies to access that matches no Rule; other active Rules still count.
+
+`test remote-access` without values, at a terminal or as Test / Explain in the menu, lets you choose them from lists. `test internet-access` and `test ai-access` do the same. Nothing typed, or 0, cancels without a test.
 
 BLACKLIST:
 

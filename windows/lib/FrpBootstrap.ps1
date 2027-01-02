@@ -828,8 +828,10 @@ function Show-FrpSetupComplete {
     Write-Host 'Remote Services'
     foreach ($row in $rows) { Write-Host ('  {0}  {1}' -f $row[0].PadRight($width), $row[1]) }
     if ($rows.Count -eq 0) { Write-Host '  none' } elseif ($address -ne $server) { Write-Host ('  The Server is also reached as {0}.' -f $server) }
+    if ($rows.Count) { Write-Host '  Who may connect to an address is decided by Remote Access on the Server.' }
     Write-Host ''
     Write-Host 'Remote access and AI execution of this host are managed on the Server.'
+    Write-Host 'Next, on the Server: sudo drlink set managed-host'
     Write-Host ''
     Write-Host 'Stop the Agent   : drlink system pause     (start it again: drlink system resume)'
     Write-Host 'Remove the Agent : drlink system uninstall'
@@ -1397,7 +1399,7 @@ function Invoke-FrpZeroTouch {
                 -AllocatorUrl $AllocatorUrl -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
                 -Services $services -OperationId $operationId | Out-Null
 
-            Write-Host 'Enrolling with allocator...'
+            Write-Host 'Enrolling with the Link Server...'
             try {
                 $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
                     -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `

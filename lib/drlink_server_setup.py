@@ -40,8 +40,11 @@ def _config(plane) -> dict:
     return load_config(Path(plane.root or "/") / "etc/drlink/config.json")
 
 
-def _menu(plane, io, title, entries, *, lines=(), once=False) -> int:
-    """A menu that stays open. An action that is cancelled returns to it; ``once`` ends it with an action that was done."""
+def _menu(plane, io, title, entries, *, lines=(), once=False, marks=None) -> int:
+    """A menu that stays open. An action that is cancelled returns to it; ``once`` ends it with an action that was done.
+
+    ``marks`` returns what is shown behind a label, such as the present state.
+    """
     while True:
         settle(io)
         _emit(io, "")
@@ -49,7 +52,7 @@ def _menu(plane, io, title, entries, *, lines=(), once=False) -> int:
             _emit(io, line)
         actions = entries() if callable(entries) else entries
         try:
-            choice = _ask_choice(io, title, [label for label, _action in actions] + [DONE], zero="Back")
+            choice = _ask_choice(io, title, [label for label, _action in actions] + [DONE], zero="Back", marks=marks() if marks else None)
         except WizardCancelled:
             return 0
         if choice == DONE:
@@ -324,9 +327,16 @@ def run_server_settings_wizard(plane, io=None) -> int:
         ("Bootstrap hostname (only when enrollment uses another name)", step(_bootstrap_name))], lines=lines))
 
 
+REMOTE_STATES = (("enabled", "Apply access rules"), ("disabled", "Block all remote connections"),
+                 ("bypassed", "Allow all connections (ignore access rules)"))
+
+
 def _remote_access_menu(plane, io) -> int:
-    """The policy of the whole Server, apart from any enrollment."""
+    """The policy of the whole Server, apart from any enrollment. A number means the same in every state."""
     from drlink_v24_cli import handle_set
+
+    def present():
+        return str(v24.get_access_policy(plane, "remote")["enforcement"] or "enabled").lower()
 
     def lines():
         policy = v24.get_access_policy(plane, "remote")
@@ -335,21 +345,21 @@ def _remote_access_menu(plane, io) -> int:
                 "  Now   : %s" % _who_line(plane),
                 "  Rules : %d, mode %s" % (rules, str(policy["mode"] or "not set").upper())]
 
-    def entries():
-        state = str(v24.get_access_policy(plane, "remote")["enforcement"] or "enabled").lower()
-
-        def change(*words):
-            def run(io):
-                settle(io)
-                handle_set(plane, ["remote-access", *words])
-            return run
-        return [(label, run) for label, run, now in (
-            ("Apply access rules", change("enabled") if state == "disabled" else change("enforcement", "enforce"), "enabled"),
-            ("Allow all connections (ignore Remote Access rules)", change("enforcement", "bypass"), "bypassed"),
-            ("Block all remote connections", change("disabled"), "disabled")) if now != state] + [
-            ("Add or change an access rule", lambda io: wizard.run_access_rule_wizard(
-                plane, "remote-access", wizard._name_step(plane, io, "remote-access"), io=io))]
-    return _menu(plane, io, "Remote Access", entries, lines=lines)
+    def change(state):
+        def run(io):
+            before = _who_line(plane)
+            if present() == state:
+                _emit(io, "No change. Now: %s" % before)
+                return
+            settle(io)
+            handle_set(plane, ["remote-access", *(("enforcement", "bypass") if state == "bypassed" else (state,))])
+            _emit(io, "Before : %s" % before)
+            _emit(io, "Now    : %s" % _who_line(plane))
+        return run
+    return _menu(plane, io, "Remote Access", [(label, change(state)) for state, label in REMOTE_STATES] + [
+        ("Add or edit an access rule", lambda io: wizard.run_access_rule_wizard(
+            plane, "remote-access", wizard._name_step(plane, io, "remote-access"), io=io))],
+        lines=lines, marks=lambda: {label: "current" for state, label in REMOTE_STATES if state == present()})
 
 
 # -- certificates -----------------------------------------------------------
@@ -911,6 +921,7 @@ def _host_name_step(io, default=None):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", value):
             return "Use letters, digits, spaces, '.', '_' or '-', at most 64, starting with a letter or digit."
         return None
+    _emit(io, "This is the name of the machine on this Server. Its OS hostname, and names in your .ssh/config, can be others.")
     return _ask_text(io, "Managed Host name", default=default, validate=valid,
                      help_text="The name you know this machine by. It is part of automatic hostnames.")
 
@@ -1270,11 +1281,37 @@ def _who_lines(plane, *, host=None, planned="") -> list:
 
 
 def _service_access(plane, row) -> tuple:
-    """(what a Rule has to name, text) of one published service: who reaches it now, by the decision that the Server enforces."""
+    """(what a Rule has to name, text, its destination in the policy) of one published service: who reaches it now, by the
+    decision that the Server enforces."""
     from drlink_runtime_policy import _destination_for_service
     row = dict(row)
     destination = _destination_for_service(plane, row)
-    return (row.get("destination_name") or "") if row.get("target_mode") == "routed" else destination, _who_reaches(plane, row, destination)
+    return (row.get("destination_name") or "") if row.get("target_mode") == "routed" else destination, _who_reaches(plane, row, destination), destination
+
+
+def _rules_about(plane, row, destination) -> list:
+    """Stored Rules that name this service, enabled or not, by the matching that the Server enforces."""
+    from drlink_control_plane import canonical_ip, membership_eligible
+    if not destination:
+        return []
+    named, address = plane.get_object(destination), destination
+    try:
+        address = str(canonical_ip(destination))
+    except ValueError:
+        if named and named["type"] == "managed_endpoint":
+            address = next((a["address"] for a in plane.endpoint_addresses(named["name"])
+                            if a["active"] and membership_eligible(a["address"])), destination)
+    return [rule for rule in plane.conn.execute("SELECT * FROM policy_rules WHERE plane='remote' ORDER BY name COLLATE NOCASE").fetchall()
+            if v24.rule_matches_service(plane, rule["id"], "tcp", row["target_port"]) and any(
+                plane._ref_covers_destination(d["ref_kind"], d["ref_id"], address, named) for d in plane.conn.execute(
+                    "SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id=?", (rule["id"],)))]
+
+
+def _rule_note(plane, rule) -> str:
+    import drlink_rule_expiry as rx
+    view = plane._rule_view(rule)
+    return "from %s to %s, service %s, %s" % (", ".join(view["sources"]) or "-", ", ".join(view["destinations"]) or "-",
+                                            v24._rule_service_public_name(plane, rule["id"]) or "-", rx.row_status(rule))
 
 
 def _who_reaches(plane, row, destination) -> str:
@@ -1313,6 +1350,15 @@ def _host_access_menu(plane, io, client) -> int:
                     and s["row"]["target_port"] == row["target_port"]]
             if also:
                 _emit(io, "The rule is about port %s of this host, so it covers %s as well." % (row["target_port"], " and ".join(also)))
+        about = {"Edit %s" % found["name"]: found for found in _rules_about(plane, row, _service_access(plane, row)[2])}
+        if about:
+            _emit(io, "These access rules name %s already. A rule applies to everything that it names, also to other services and hosts." % item["name"])
+            add = "Add a new rule"
+            choice = _ask_choice(io, "Access rules about %s" % item["name"], list(about) + [add],
+                                 notes={label: _rule_note(plane, found) for label, found in about.items()})
+            if choice != add:
+                wizard.run_access_rule_wizard(plane, "remote-access", about[choice]["name"], io=io)
+                return
         base = re.sub(r"[^A-Za-z0-9._-]+", "-", "%s-%s" % (name, item["name"])).strip("-.")[:56] or "rule"
         taken = {n.casefold() for n in wizard._stored_names(plane, "remote-access")}
         suggested, number = base, 1
@@ -1845,16 +1891,17 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
     def run(io):
         name = host
         if name is None:
-            hosts = {"%s \u2014 %s" % (name, plane.managed_host_connectivity(client)): client["id"] for name, client in managed_hosts(plane)}
+            hosts = {"%s %s \u2014 %s" % (name, wizard.os_hostname(client), plane.managed_host_connectivity(client)): client["id"]
+                     for name, client in managed_hosts(plane)}
             if not hosts:
                 _emit(io, "No Managed Host is enrolled yet. Enroll one: sudo drlink set enrollment zero-touch")
                 return 0
-            name = hosts[_ask_choice(io, "Managed Host", list(hosts), aliases={text.rsplit(" \u2014 ", 1)[0].casefold(): text for text in hosts})]
+            name = hosts[_ask_choice(io, "Managed Host", list(hosts), aliases={text.rsplit(" (OS hostname", 1)[0].casefold(): text for text in hosts})]
         client = plane.require_client(name)
 
         def lines():
             current = plane.require_client(client["id"])
-            found = ["Managed Host: %s (%s)" % (current["label"] or current["id"], plane.managed_host_connectivity(current)),
+            found = ["Managed Host: %s %s, %s" % (current["label"] or current["id"], wizard.os_hostname(current), plane.managed_host_connectivity(current)),
                      "Groups      : %s" % (", ".join(_host_groups(plane, current).values()) or "none"),
                      "AI execution: %s" % accounts.short_state(plane, current), "Remote Services:"]
             for item in _services(plane, current):

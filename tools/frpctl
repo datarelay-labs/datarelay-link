@@ -862,46 +862,10 @@ sys.stdout.write(text if text.endswith("\n") else text + "\n")
 PY
 }
 
-frpctl_nav_test_access() {
-  local plane="$1" source destination detail
-  case "$plane" in
-    remote-access|internet-access)
-      frpctl_dispatch show network-objects || return $?
-      source="$(frpctl_nav_prompt_id "Source Network Object (? help, 0 cancels): ")" || return 1
-      [[ -n "$source" ]] || { echo "Cancelled."; return 0; }
-      frpctl_dispatch show network-objects || return $?
-      destination="$(frpctl_nav_prompt_id "Destination Network Object (? help, 0 cancels): ")" || return 1
-      [[ -n "$destination" ]] || { echo "Cancelled."; return 0; }
-      frpctl_dispatch show service-objects || return $?
-      detail="$(frpctl_nav_prompt_id "Service Object (? help, 0 cancels): ")" || return 1
-      [[ -n "$detail" ]] || { echo "Cancelled."; return 0; }
-      frpctl_dispatch test "$plane" source "$source" destination "$destination" service "$detail"
-      ;;
-    ai-access)
-      frpctl_dispatch show ai-identities || return $?
-      source="$(frpctl_nav_prompt_id "AI Identity (? help, 0 cancels): ")" || return 1
-      [[ -n "$source" ]] || { echo "Cancelled."; return 0; }
-      frpctl_dispatch show managed-hosts || return $?
-      destination="$(frpctl_nav_prompt_id "Destination Managed Host or this-server (? help, 0 cancels): ")" || return 1
-      [[ -n "$destination" ]] || { echo "Cancelled."; return 0; }
-      frpctl_dispatch show permission-objects || return $?
-      detail="$(frpctl_nav_prompt_id "Permission Object or permission (? help, 0 cancels): ")" || return 1
-      [[ -n "$detail" ]] || { echo "Cancelled."; return 0; }
-      frpctl_dispatch test ai-access source "$source" destination "$destination" permission "$detail"
-      ;;
-  esac
-}
-
 frpctl_nav_dispatch_command() {
   local cmd="$1"
   local prompt="" path=""
   local -a toks=()
-  case "$cmd" in
-    "test remote-access"|"test internet-access"|"test ai-access")
-      frpctl_nav_test_access "${cmd#test }"
-      return $?
-      ;;
-  esac
   # shellcheck disable=SC2206
   toks=($cmd)
   case "$cmd" in
@@ -951,6 +915,36 @@ frpctl_nav_prompt_id() {
   printf '%s' "$value"
 }
 
+# One enrollment of a kind, chosen from the list: an "active" one can be revoked, a "terminal" one is a record to delete.
+# Prints its ID; nothing when the person stops or there is none (the reason is said).
+frpctl_select_enrollment() {
+  local kind="$1" what="active" rows="" id text choice i
+  local -a ids=()
+  [[ "$kind" == active ]] || what="finished"
+  rows="$(frpctl_invoke frp-enrollments --select "$kind")" || return 1
+  if [[ -z "$rows" ]]; then
+    echo "There is no ${what} enrollment." >&2
+    return 0
+  fi
+  { echo; echo "Enrollments (${what})"; } >&2
+  while IFS=$'\t' read -r id text; do
+    ids+=("$id")
+    echo "${#ids[@]}) ${id}  ${text}" >&2
+  done <<<"$rows"
+  while true; do
+    choice="$(frpctl_nav_prompt_id "Number or enrollment ID (? help, 0 cancels): " true)" || return 1
+    [[ -n "$choice" ]] || return 0
+    choice="$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]')"
+    for i in "${!ids[@]}"; do
+      if [[ "$choice" == "$((i + 1))" || "$choice" == "${ids[$i]}" ]]; then
+        printf '%s' "${ids[$i]}"
+        return 0
+      fi
+    done
+    echo "ERROR: ${choice} is not in this list." >&2
+  done
+}
+
 frpctl_nav_workflow() {
   local workflow="$1"
   local id path value profile
@@ -983,12 +977,22 @@ frpctl_nav_workflow() {
       frpctl_dispatch system diff "$id" "$value"
       ;;
     revoke_enrollment | delete_enrollment)
-      id="$(frpctl_nav_prompt_id "Enrollment ID (? help, 0 cancels): " true)" || return 1
+      profile=terminal
+      [[ "$workflow" == delete_enrollment ]] || profile=active
+      id="$(frpctl_select_enrollment "$profile")" || return 1
       if [[ -z "$id" ]]; then
         echo "Cancelled. No changes were applied."
         return 0
       fi
-      frpctl_dispatch unset enrollment "$id" || true
+      _FRPCTL_ENROLLMENT_KIND="$profile" frpctl_dispatch unset enrollment "$id" || true
+      ;;
+    validate_backup)
+      path="$(frpctl_select_backup_archive)" || return 1
+      if [[ -z "$path" ]]; then
+        echo "Cancelled. Nothing was validated."
+        return 0
+      fi
+      frpctl_dispatch system backup validate "$path" || true
       ;;
     restore_backup)
       path="$(frpctl_select_backup_archive)" || return 1
@@ -2451,6 +2455,14 @@ frpctl_unset_enrollment() {
   fi
 
   echo "Enrollment: $id"
+  # Chosen in the menu for one of the two actions: its state can have changed since the list was shown.
+  case "${_FRPCTL_ENROLLMENT_KIND:-}:$state" in
+    active:EXPIRED|active:COMPLETED|active:REVOKED|active:USED|active:TERMINAL|terminal:PENDING|terminal:BOUND|terminal:ACTIVE|terminal:ISSUED)
+      echo "ERROR: this enrollment is $(printf '%s' "$state" | tr '[:upper:]' '[:lower:]') now. Look at it again: show enrollment $id" >&2
+      echo "No changes were applied." >&2
+      return 1
+      ;;
+  esac
   case "$state" in
     PENDING|BOUND|ACTIVE|ISSUED)
       echo "Action: Revoke active enrollment"

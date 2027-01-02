@@ -229,8 +229,9 @@ Wizard asks for a CA only while none is stored, or while several are stored and 
 An enrollment never changes Remote Access. The Review says who will reach the new services under the policy of now: nobody
 without a policy, with a WHITELIST only what a Rule names, everyone with a BLACKLIST or while the Rules are bypassed. After
 the host has connected, `set managed-host <HOST>`, "Who may connect to this host", makes an Access Rule for one service of
-this host. The Rule belongs to the host and not to its name. The policy of the whole Server is under `set server`,
-"Remote Access": apply access rules, allow all connections (`enforcement bypass`) or block all remote connections.
+this host, or edits one that names it already. The Rule belongs to the host and not to its name. The policy of the whole
+Server is under `set server`, "Remote Access": apply access rules, block all remote connections, or allow all connections
+(`enforcement bypass`).
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. The first download does not check the certificate of the Server (owner decision 2026-12-31); every later stage checks it. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 
@@ -332,15 +333,17 @@ Authentication and authorization are separate: a connected AI Identity may do no
    the readiness of each target, and why the Rule is not in effect when it is disabled, has expired or enforcement is off. If
    every current target is denied, Apply asks once more. A Rule of a group covers its members at the time of each
    call: membership changes access, and the Rule stays as it is.
-3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
-   Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission
-   Object or Group.
+3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Full Access (all
+   seven permissions, so also write, upload, download and delete files); or Custom, with single permissions or a stored
+   Permission Object or Group. Full Access is no right to other hosts, to root or to directories that are not approved.
 4. **Run As.** For a group or all hosts it is the default account approved for each host. For one host it is that
    default or one approved account; for this Server one of its own approved accounts. It is asked only where there is a
    choice. An administrator account is used only when a Rule for that one host names it.
    Where no account is approved for a chosen host yet, the Wizard offers to approve one in passing.
-5. **How long it is valid.** Permanent, 1 hour, 24 hours, 7 days or another time. Every new Rule says so; a changed Rule
-   shows its present setting, and Enter keeps it. The Review shows the end that Apply stores.
+5. **How long it remains active.** Permanent, 1 hour, 24 hours, 7 days, or "Custom duration or expiration": a duration
+   such as 90m or 3d, or a date and time with its timezone offset. Every new Rule says so; a changed Rule shows its
+   present setting, and Enter keeps it. The Review shows the end that Apply stores. The end stops new access only;
+   sessions and jobs that were admitted before are not ended by it.
 6. **Review** with a suggested Rule name, then Apply. Paths, further accounts and the job limit are under Edit.
 
 File access is limited to the directories that were approved on this Server for the account that runs on each host. The Rule stores `/**` for
@@ -942,7 +945,7 @@ The canonical setup command is `set mcp-server` (MCP Server Settings): Configure
 
 ### MCP Server Settings and AI Access workflow
 
-Execution accounts: `set managed-host <HOST>`, AI execution accounts, approves, changes and withdraws the OS accounts that AI operations may use on a Managed Host; the Agent applies it with its next heartbeat. On a Managed Host `system execution` shows what is approved, `system execution withdraw` stops AI execution on that host at once, which the Server cannot lift, and `system execution configure` lifts it. On the Server `system execution [status|configure|withdraw]` approves the accounts of the Server itself; `set mcp-server` reuses it. Status is stored approval, not a live execution test. Configure/withdraw require the installed host's interactive local administrator. On the Server the stored approval takes effect immediately for `server:self`: once one is recorded it is the only source of execution accounts, a withdrawal denies new requests and ends running jobs, and `DRLINK_MCP_SERVER_*` service settings apply only while no approval was ever recorded. For Rule intent use `set ai-access <RULE> execution host-default` or `accounts <NAME>[,NAME...] default-account <NAME>`; the forms are mutually exclusive. Explicit names require one negotiated Managed Host or server:self. A dynamic trusted group may reference its reviewed nonadministrative host defaults. Rule storage does not approve OS identity, and unqualified targets cannot use the new binding. No automatic migration of legacy Rules or accounts.
+Execution accounts: `set managed-host <HOST>`, AI execution accounts, approves, changes and withdraws the OS accounts that AI operations may use on a Managed Host; the Agent applies it with its next heartbeat. On a Managed Host `system execution` and `system execution status` show what is approved and change nothing, `system execution withdraw` stops AI execution on that host at once, which the Server cannot lift, and `system execution configure` lifts only that stop; without one it changes nothing. On the Server `system execution [status|configure|withdraw]` approves the accounts of the Server itself; `set mcp-server` reuses it. Status is stored approval, not a live execution test. Configure/withdraw require the installed host's interactive local administrator. On the Server the stored approval takes effect immediately for `server:self`: once one is recorded it is the only source of execution accounts, a withdrawal denies new requests and ends running jobs, and `DRLINK_MCP_SERVER_*` service settings apply only while no approval was ever recorded. For Rule intent use `set ai-access <RULE> execution host-default` or `accounts <NAME>[,NAME...] default-account <NAME>`; the forms are mutually exclusive. Explicit names require one negotiated Managed Host or server:self. A dynamic trusted group may reference its reviewed nonadministrative host defaults. Rule storage does not approve OS identity, and unqualified targets cannot use the new binding. No automatic migration of legacy Rules or accounts.
 
 Hosts without approvals (Server): `system execution exception [status | approve HOST | withdraw HOST]`. `status` lists every Managed Host with its approval or the missing step. `approve` lets a host whose Agent is from before execution approvals run AI operations for 1 to 14 days as the account of that Agent; the administrator types account, permissions and days. See [FRP_UPGRADE.md](FRP_UPGRADE.md#rollback).
 
@@ -994,6 +997,9 @@ stdin terminator:
 ```text
 :end
 ```
+
+The usual way: export the configuration, edit the file, review it once, then apply it. `test configuration` and
+`system diff configuration` show the same plan, so one of the two is enough; `apply` checks the file again and asks.
 
 Server Bundle and Agent Bundle are independently atomic within their current CLI context. Cross-context distributed atomicity is not provided.
 

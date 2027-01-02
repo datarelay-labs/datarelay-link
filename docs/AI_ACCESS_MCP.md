@@ -19,7 +19,7 @@ This is the candidate UX contract, not a claim of installed release qualificatio
 - **AI Identities** (`set ai-identity`): connect, verify, reconnect and manage credentials. Authentication alone is not authorization.
 - **AI Access Rules**: select verified Source, Destination (existing host, trusted group/dynamic scope or explicitly selected `server:self`), Permission, direct-file paths, and execution-account selection for an eligible target (UEI target contract). Account selection is part of the same reviewed rule, not an independent grant.
 - **MCP Server Settings** uses shared System infrastructure, reuses ready TLS, and checks actual readiness. Offer the same AI Access wizard after connection; show and validate the local executor ceiling inline, using explicit local review when needed. Direct mode retains the single443 prerequisite. No silent deployment-mode switch; diagnostics without live evidence are NOT TESTED.
-- **Advanced Permissions**: custom Permission Objects/Groups only when needed. Read Only grants host-info, process-read and scoped file-read, never shell. For qualified execution targets, Run Commands & Manage Files supports selected existing OS accounts, including explicitly approved root, with direct-file paths defaulting to `/**` only on a new explicitly reviewed rule. No automatic root grant.
+- **Advanced Permissions**: custom Permission Objects/Groups only when needed. Read Only grants host-info, process-read and scoped file-read, never shell. For qualified execution targets, Full Access supports selected existing OS accounts, including explicitly approved root, with direct-file paths defaulting to `/**` only on a new explicitly reviewed rule. No automatic root grant.
 - AI Access is WHITELIST-only. The wizard and one-shot Rule grammar require no mode field; first reviewed rule initializes WHITELIST atomically. No Policy, disabled enforcement, unverified/revoked identity, no matching rule or unsafe/unavailable target remains DENY.
 
 First connection: MCP Server Settings (endpoint, TLS and optional native execution) → AI Identity: connect an interactive client through the common OAuth flow → complete verified OAuth/PKCE or supported credential workflow → open the named Access Rule with Source preselected → choose Destination, Permission and the approved target default or optional allowed account, review effective paths and OS authority → apply once and verify. Skipping the rule leaves DENY. The optional first-owner shortcut is only an explicitly reviewed rule, not a special trust mechanism. Existing hosts are the default; future trusted group members require explicit dynamic scope. Under UEI, configure each host’s approved existing default account once; ordinary requests require no account input. Removing trust/group membership withdraws applicable grants. Subsequent AI connections reuse infrastructure, not other identities' grants.
@@ -31,15 +31,17 @@ The Wizard of a Rule (`set ai-access`) asks in this order:
 2. **Access Target.** This DRLink Server (MCP Server); All Trusted Managed Hosts, present and future, without this
    Server; an Individual Managed Host; or a Managed Host Group, which can be made here with its hosts. A Rule of a group
    covers its members at the time of each call: membership changes access, and the Rule stays as it is.
-3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
-   Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission
-   Object or Group.
+3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Full Access (all
+   seven permissions, so also write, upload, download and delete files); or Custom, with single permissions or a stored
+   Permission Object or Group. Full Access is no right to other hosts, to root or to directories that are not approved.
 4. **Run As.** For a group or all hosts it is the default account approved for each host. For one host it is that
    default or one approved account; for this Server one of its own approved accounts. It is asked only where there is a
    choice. An administrator account is used only when a Rule for that one host names it.
    Where no account is approved for a chosen host yet, the Wizard offers to approve one in passing.
-5. **How long it is valid.** Permanent, 1 hour, 24 hours, 7 days or another time. Every new Rule says so; a changed Rule
-   shows its present setting, and Enter keeps it. The Review shows the end that Apply stores.
+5. **How long it remains active.** Permanent, 1 hour, 24 hours, 7 days, or "Custom duration or expiration": a duration
+   such as 90m or 3d, or a date and time with its timezone offset. Every new Rule says so; a changed Rule shows its
+   present setting, and Enter keeps it. The Review shows the end that Apply stores. The end stops new access only;
+   sessions and jobs that were admitted before are not ended by it.
 6. **Review** with a suggested Rule name, then Apply. Paths, further accounts and the job limit are under Edit.
 
 File access is limited to the directories that were approved on this Server for the account that runs on each host. The Rule stores `/**` for
@@ -217,7 +219,7 @@ Machine-side OAuth discovery, token exchange, MCP initialize, tools/list, and di
 
 ## 3. Permission Objects
 
-The normal Rule wizard offers built-in Read Only, Run Commands, Run Commands & Manage Files, and Custom choices. Built-in choices resolve to deterministic reusable permission objects, with path scope shown and reviewed separately on the Rule. No separate Permission Object creation is required for built-ins. Custom Objects/Groups remain advanced and use the same policy engine. Do not silently change existing named objects or grants.
+The normal Rule wizard offers built-in Read Only, Run Commands, Full Access, and Custom choices. Built-in choices resolve to deterministic reusable permission objects, with path scope shown and reviewed separately on the Rule. No separate Permission Object creation is required for built-ins. Custom Objects/Groups remain advanced and use the same policy engine. Do not silently change existing named objects or grants.
 
 Permission Objects contain reusable DRLink operation permissions such as:
 
@@ -267,12 +269,12 @@ set ai-access claude-prod source claude destination production-servers permissio
 
 **User outcome:** a user says "fix the project, test and deploy it". For Server-self and qualified Managed Hosts, the AI discovers its effective execution context and uses the approved default or an explicitly allowed account. The operator configures each host default once. The user never has to provide an account or path for routine requests. No automatic root retry, sudo password manager, command classifier, new gateway or sandbox is in scope.
 
-For Run Commands & Manage Files (and Custom with account-bearing operations) on a qualified target, show the default existing OS account, additional existing accounts (multi-select), and explicit Administrator/root choice. Root may be the only or default account; no forced `drlink-mcp` account. Default is one allowed account, chosen explicitly; root must never be selected implicitly. A read-only rule offers no arbitrary execution account switch: diagnostic tools and scoped reads use a locally approved nonprivileged reader, and shell/write/delete/transfer permissions not granted by the rule are denied. Read-only plus management are not independent modes that can be combined to elevate a grant; Permission describes capabilities and accounts describe execution identity.
+For Full Access (and Custom with account-bearing operations) on a qualified target, show the default existing OS account, additional existing accounts (multi-select), and explicit Administrator/root choice. Root may be the only or default account; no forced `drlink-mcp` account. Default is one allowed account, chosen explicitly; root must never be selected implicitly. A read-only rule offers no arbitrary execution account switch: diagnostic tools and scoped reads use a locally approved nonprivileged reader, and shell/write/delete/transfer permissions not granted by the rule are denied. Read-only plus management are not independent modes that can be combined to elevate a grant; Permission describes capabilities and accounts describe execution identity.
 
 ```text
 Source           : ChatGPT
 Destination      : server:self
-Permission       : Run Commands & Manage Files
+Permission       : Full Access
 Default account  : aella
 Additional users : ubuntu
 Administrator    : root (explicitly approved)
@@ -286,7 +288,7 @@ Select accounts from the target host’s eligible existing OS users, not arbitra
 
 For each qualified execution operation, resolve target and current identity, then choose the explicitly requested `run_as` or a unique effective default. Apply one complete enabled matching rule that authorizes the capability, account and applicable path together; do not union independent rules into a new grant. If matching eligible rules disagree on the implicit default, return an ambiguity error with the authorized choices; explicit `run_as` can select an otherwise fully authorized rule. Never silently choose root or substitute another account. Job operations inherit the original target, immutable identity, UID/account, rule context and cwd; do not accept an account switch. Recheck current entitlement for every call, deny revoked job access and terminate tracked running jobs and descendants on revocation or loss of their grant within a measured bound. Current process-group cleanup does not prove containment of detached descendants; UEI must qualify native containment before claiming it.
 
-**Paths:** direct file operations enforce rule scopes and OS permissions; qualified execution targets additionally enforce their approved local direct-file ceilings; all files is `/**` in policy and `/` as an OS root. Run Commands & Manage Files defaults to full direct-file paths only with explicit review; narrower custom paths remain possible. Initial cwd is not a shell sandbox. For qualified commands, omitted cwd selects the target-approved per-account default (normally its accessible HOME); if no safe approved default exists return a diagnostic, never guess or fall back to root. Explicit invalid/out-of-scope cwd fails. A filesystem-wide grant may resolve legitimate existing directory aliases to their canonical cwd; scoped file operations retain traversal/symlink protections. For a general shell, the actual account's OS authority applies regardless of direct-file paths.
+**Paths:** direct file operations enforce rule scopes and OS permissions; qualified execution targets additionally enforce their approved local direct-file ceilings; all files is `/**` in policy and `/` as an OS root. Full Access defaults to full direct-file paths only with explicit review; narrower custom paths remain possible. Initial cwd is not a shell sandbox. For qualified commands, omitted cwd selects the target-approved per-account default (normally its accessible HOME); if no safe approved default exists return a diagnostic, never guess or fall back to root. Explicit invalid/out-of-scope cwd fails. A filesystem-wide grant may resolve legitimate existing directory aliases to their canonical cwd; scoped file operations retain traversal/symlink protections. For a general shell, the actual account's OS authority applies regardless of direct-file paths.
 
 **Execution account selection:** an explicitly reviewed host-default reference selects only the host's approved nonadministrative default; an explicit account binding authorizes only the approved choices for the selected target. Optional alternatives and administrators are separately allowed, never inferred from the host's service account or ordinary host-default reference. Dynamic group selection resolves each host independently. A host default change invalidates old grants; subsequent ordinary requests use the newly reviewed default only if a complete Rule authorizes it. No automatic administrator selection or legacy inherited-identity migration. Existing Server-self explicit bindings retain their verified semantics.
 
@@ -455,8 +457,10 @@ Pre-v2.4 capability/action records are not an effective authorization source and
 may use on one host. Nothing is approved by default, and no step on the host is part of it.
 
 1. The Agent reports the accounts of its host that have a shell and a home, each with a digest of its identity. The
-   administrator of the Server chooses one or more, a default, the directories for files and the start directory. An
-   administrator account (`root`, and `SYSTEM` on Windows) is offered under Advanced and asked for by name.
+   administrator of the Server chooses one or more, a default, the directories for files and the start directory. The
+   screen names the Agent that reported the accounts and its last heartbeat. `root` is offered under Advanced and asked
+   for by name. A Windows host has another screen: AI operations run there as `SYSTEM` only, so it asks for the folders,
+   for commands, and for `SYSTEM` by name as an administrator. macOS runs no AI commands in this version.
 2. The decision is stored with a number that only grows, a random ID, the host and the enrollment it was made for. It is
    recorded like every configuration change (`show revisions`).
 3. The Agent receives it only in the signed answer to its own heartbeat, which is bound to that request. It refuses a
@@ -469,7 +473,8 @@ may use on one host. Nothing is approved by default, and no step on the host is 
 
 An administrator of the host can stop AI execution there at any time with `system execution withdraw`; the Server shows
 `BLOCKED ON THE HOST` and cannot lift it. `system execution configure` on the host lifts the block, and the present
-decision of the Server applies again. `system execution` on a host shows what is approved there.
+decision of the Server applies again; where nothing is blocked it only shows the state. `system execution` on a host
+shows what is approved there and names these two commands. A host never approves an account of its own.
 
 **Hosts from before.** An approval that was made on the host itself goes on after an update until the Server decides;
 then the decision replaces it. An approval that was withdrawn on the host counts as a block of that host. An Agent of an

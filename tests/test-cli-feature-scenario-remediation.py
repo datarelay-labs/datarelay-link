@@ -174,7 +174,8 @@ frpctl_nav_prompt_id 'Name: '
             root_help = catalog.root_command_overview(role, detailed=True)
             self.assertEqual(root_help.count("help remote-services"), 1)
         server_help = grammar.help_text(["remote-services"], "server")
-        self.assertIn("owned by Agent Hosts", server_help)
+        # The operator of the Server works there first; what an Agent administrator can do is named apart from it.
+        self.assertLess(server_help.index("  set managed-host <HOST>\n"), server_help.index("On an Agent Host its own administrator"))
         self.assertIn("show managed-host <HOST> remote-services", server_help)
 
     def test_version_help_describes_checksum_as_optional(self):
@@ -2111,7 +2112,7 @@ while True:
 
     def test_terminal_enrollment_menu_dispatches_canonical_unset(self):
         script = '''source "$1"
-frpctl_nav_prompt_id() { printf '%s' terminal-id; }
+frpctl_select_enrollment() { printf '%s' terminal-id; }
 frpctl_dispatch() { printf '%s\\n' "$@"; }
 frpctl_nav_workflow delete_enrollment
 '''

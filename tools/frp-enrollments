@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
 CONFIG = Path(ROOT + '/etc/drlink/config.json')
+SELECTABLE = {'active': ('pending', 'bound'), 'terminal': ('expired', 'completed', 'revoked')}
 
 
 def remap(path):
@@ -161,6 +162,10 @@ def main(argv=None):
         '--state-only', action='store_true',
         help='print only the normalized state for one enrollment ID',
     )
+    parser.add_argument(
+        '--select', choices=sorted(SELECTABLE),
+        help='print ID and description, tab separated, of the enrollments that can be revoked (active) or deleted (terminal)',
+    )
     args = parser.parse_args(argv)
     if args.state_only and not args.id:
         parser.error('--state-only requires an enrollment ID')
@@ -169,6 +174,11 @@ def main(argv=None):
     except (OSError, ValueError, TypeError):
         raise SystemExit("ERROR: Enrollment storage configuration is unavailable.\nRun: sudo drlink system diagnostics\nNo changes were applied.") from None
     rows = collect_rows(enrollments, bootstrap, int(time.time()))
+    if args.select:
+        for row in rows:
+            if row['state'] in SELECTABLE[args.select] and re.fullmatch(r'[0-9a-f]{16}', row['id']):
+                print('%s\t%s, %s, %s, expires %s' % (row['id'], row['label'], row['type'], row['state'], row['expires']))
+        return 0
     if args.id:
         target = str(args.id).strip().lower()
         row = next((item for item in rows if str(item.get('id') or '').lower() == target), None)

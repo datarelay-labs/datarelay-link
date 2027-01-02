@@ -1007,7 +1007,8 @@ def domain_help(topic, role):
             "Sections and objects omitted from a bundle remain unchanged; state: absent explicitly deletes an object.\n"
             "An identical bundle produces NO CHANGE. Dependencies are validated before atomic apply on this host.\n"
             + ("Optional sourceRevision is the Server base revision; a stale value rejects apply without changes.\n" if server else "")
-            + "Validate with test configuration <FILE>, inspect system diff configuration <FILE>, then review system apply configuration <FILE>.\n"
+            + "Review a file once, with test configuration <FILE> or with system diff configuration <FILE>: both show the same plan.\n"
+            "Then system apply configuration <FILE> checks it again, shows the plan and asks.\n"
             "Use '-' for stdin; in the interactive CLI finish the YAML with a line containing :end.\n"
         )
     if topic in ("managed-host", "managed-hosts"):
@@ -1097,6 +1098,7 @@ def domain_help(topic, role):
             "  menu → Remote Access\n\n"
             "Everyday commands:\n"
             "  show remote-access\n"
+            "  show remote-access <RULE>\n"
             "  set remote-access <RULE>\n"
             "  set remote-access enabled|disabled\n"
             "  set remote-access enforcement bypass|enforce\n"
@@ -1118,8 +1120,13 @@ def domain_help(topic, role):
     if topic in ("remote-service", "remote-services"):
         if server:
             return (
-                "Remote Services are owned by Agent Hosts.\n\n"
+                "Remote Services\n"
+                "===============\n\n"
+                "Connections from the Server to services of a Managed Host, or of a machine that it reaches.\n"
+                "Manage them here on the Server; who may connect is decided by Remote Access, also here.\n\n"
                 "On the Server:\n"
+                "  set managed-host <HOST>\n"
+                "    Guided: add, change, move or delete a Remote Service, and who may connect to it.\n"
                 "  show managed-services\n"
                 "  show managed-host <HOST> remote-services\n"
                 "  show managed-host <HOST> remote-services moves\n"
@@ -1130,7 +1137,7 @@ def domain_help(topic, role):
                 "Port requests are applied by the owning Agent; PENDING is not active yet.\n"
                 "With publication fqdn the Server serves the hostname at once when web publishing is enabled.\n"
                 "New services default to this-host.\n\n"
-                "On an Agent Host:\n"
+                "On an Agent Host its own administrator can manage the services of that host too:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"
             )
@@ -1168,6 +1175,7 @@ def domain_help(topic, role):
             "  menu → Internet Access\n\n"
             "Everyday commands:\n"
             "  show internet-access\n"
+            "  show internet-access <RULE>\n"
             "  set internet-access <RULE>\n"
             "  set internet-access enabled|disabled\n"
             "A Rule name creates/edits one Rule; Rule-local enabled|disabled changes only that Rule.\n"
@@ -1179,7 +1187,10 @@ def domain_help(topic, role):
         if not server:
             return "MCP Server Settings are available on a Data Relay Link server.\n"
         return ("MCP Server Settings\n===================\n\n"
-                "set mcp-server guides endpoint/TLS configuration and then reviews Server execution; diagnostics is separate.\n"
+                "set mcp-server guides endpoint/TLS configuration and then reviews Server execution. It changes settings.\n"
+                "Look at the state without changing anything:\n"
+                "  system diagnostics mcp\n"
+                "  system certificate status\n"
                 "Use set ai-identity to connect and authenticate an AI client; set ai-access to grant access.\n"
                 "Server execution requires explicit local administrator approval. It never creates an AI Access Rule.\n"
                 "menu → AI Access → MCP Server Settings\n")
@@ -1209,14 +1220,16 @@ def domain_help(topic, role):
             "  set permission-object <NAME> permissions <PERM>[,PERM...]\n"
             "  set permission-group <NAME> members <PO>[,PO...]\n"
             "  set ai-access <RULE> source <IDENTITY> \\\n"
-            "      destination <DEST> permission <PERM|GROUP> enabled\n"
+            "      destination <DEST> permission <PERM|GROUP> \\\n"
+            "      execution host-default paths \"/**\" enabled\n"
+            "  Commands and file access need both: the account approved for the host, and the paths (/** is every directory approved there).\n"
             "  set ai-access <RULE> enabled|disabled\n"
             "  set ai-access <RULE> execution host-default\n"
             "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
             "The final enabled|disabled form starts and stops AI Access; it does not create or change a Rule.\n"
             "The Rule-local enabled|disabled form changes only that Rule. Reserved global tokens enabled and disabled cannot be Rule names.\n"
-            "  test ai-access source <IDENTITY> destination <DEST> permission <PERM>\n"
+            "  test ai-access source <IDENTITY> destination <DEST> permission <PERM> [path <PATH>]\n"
             "  show ai-access\n"
             "  show ai-access-log\n"
             "  show ai-access-log identity <IDENTITY>\n"
@@ -1922,6 +1935,20 @@ def command_help(cmd):
 
 WORKFLOWS = (
     (
+        "From a new Server to the first access",
+        (
+            "set server",
+            "set enrollment zero-touch",
+            "set managed-host <HOST>",
+            "set ai-access",
+        ),
+        "In this order, all on the Server. set server: the publication domain and its certificate, only when web services get "
+        "hostnames. set enrollment zero-touch creates the command that is run once on the host. set managed-host: its Remote "
+        "Services, who may connect, and the OS account for AI commands. set ai-access: the AI Identity and what it may do. "
+        "Check with Test / Explain, then with a real connection.",
+        "server",
+    ),
+    (
         "Connect a Managed Host",
         (
             "set enrollment zero-touch",
@@ -1932,8 +1959,8 @@ WORKFLOWS = (
         "Zero-Touch enrollment is the recommended path. Use "
         "'set enrollment bulk' for bounded multi-ticket issuance "
         "(max 10 per request, max 10 active unused). "
-        "Remote Services are created on the Agent Host through 'sudo drlink'; "
-        "the Server manages their public endpoints.",
+        "Then, on the Server: set managed-host <HOST> manages its Remote Services, who may connect to them "
+        "and the OS account for AI commands.",
         "server",
     ),
     (
@@ -1943,8 +1970,8 @@ WORKFLOWS = (
             "show remote-service ssh-access",
             "show remote-services",
         ),
-        "Remote Services are owned by the Agent Host. The Server allocates "
-        "the public endpoint when the Agent is connected.",
+        "The administrator of the DRLink Server can do the same there with set managed-host <HOST>. "
+        "The Server allocates the public endpoint when the Agent is connected, and decides who may connect.",
         "agent",
     ),
     (
@@ -1969,15 +1996,17 @@ WORKFLOWS = (
     (
         "AI Access lifecycle",
         (
+            "set managed-host ubuntu-prod",
             "set ai-identity automation-bot",
             "set permission-object exec-only permissions command-exec",
-            "set ai-access allow-exec source automation-bot destination ubuntu-prod permission exec-only enabled",
+            'set ai-access allow-exec source automation-bot destination ubuntu-prod permission exec-only execution host-default paths "/**" enabled',
             "test ai-access source automation-bot destination ubuntu-prod permission command-exec",
             "show ai-access",
             "show ai-access-log",
         ),
-        "Authenticate the AI Identity, approve an account for AI commands on the target host with "
-        "set managed-host, then save the Access Rule. test ai-access evaluates saved policy/readiness only; "
+        "First approve an ordinary account for AI commands on the target host: set managed-host, AI execution accounts. "
+        "Then sign in with the AI Identity and save the Access Rule; execution host-default uses the approved account, "
+        "and /** stands for the directories approved with it. test ai-access evaluates saved policy/readiness only; "
         "run an authenticated MCP operation to verify live behavior and inspect show ai-access-log. "
         "Destinations include server:self, managed-hosts:trusted, an individual Managed Host, or a Managed Host Group. Built-in permission profiles or custom Permission Objects/Groups are supported.",
         "server",
@@ -1985,13 +2014,13 @@ WORKFLOWS = (
     (
         "ConfigurationBundle",
         (
+            "system export configuration drlink.yaml",
             "test configuration drlink.yaml",
-            "system diff configuration drlink.yaml",
             "system apply configuration drlink.yaml",
-            "system export configuration exported.yaml",
         ),
-        "File or stdin ('-') input is supported. Apply validates, tests, "
-        "diffs, confirms, then commits atomically.",
+        "Edit the exported file, review it once, then apply. system diff configuration shows the same plan as "
+        "test configuration, so one of the two is enough. File or stdin ('-') input is supported. "
+        "Apply validates again, shows the plan, confirms, then commits atomically.",
         "any",
     ),
     (
@@ -2139,7 +2168,7 @@ NAVIGATION_TREE = {
     ),
     "client.configuration": (
         ("client_cfg_test", "Test Configuration", "Validate a ConfigurationBundle without applying it.", "command", "test configuration"),
-        ("client_cfg_diff", "Diff Configuration", "Compare a bundle with the current Agent configuration.", "command", "system diff configuration"),
+        ("client_cfg_diff", "Diff Configuration", "Compare a bundle with the current Agent configuration: the same plan as Test, one of the two is enough.", "command", "system diff configuration"),
         ("client_cfg_apply", "Apply Configuration", "Review and apply a validated ConfigurationBundle.", "command", "system apply configuration"),
         ("client_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
@@ -2151,7 +2180,7 @@ NAVIGATION_TREE = {
         ("client_sys_proxy", "Proxy", "Show the proxy that this Agent uses to reach the Server.", "command", "show proxy"),
         ("client_sys_proxy_set", "Set proxy", "Use an HTTP proxy to reach the Server; the connection restarts.", "command", "set proxy"),
         ("client_sys_proxy_unset", "Remove proxy", "Reach the Server without a proxy; the connection restarts.", "command", "unset proxy"),
-        ("client_sys_execution", "AI execution on this host", "What the Server approved for AI commands here; stop them on this host, or lift that stop.", "command", "system execution"),
+        ("client_sys_execution", "AI execution on this host", "What the Server approved for AI commands here; stop them on this host, or lift that stop.", "submenu", "client.system.execution"),
         ("client_sys_support", "Support Bundle", "Collect diagnostic information for support.", "command", "system support-bundle"),
         ("client_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         (
@@ -2162,6 +2191,12 @@ NAVIGATION_TREE = {
             "client.system.updates",
         ),
         ("client_sys_uninstall", "Uninstall Data Relay Link", "Remove Data Relay Link from this host.", "command", "system uninstall"),
+        ("back", "Back", "", "back", None),
+    ),
+    "client.system.execution": (
+        ("client_exec_status", "Show the state", "The accounts that the Server approved, and whether this host blocks AI commands. Nothing is changed.", "command", "system execution status"),
+        ("client_exec_stop", "Stop AI commands on this host", "For an emergency: running commands end, and the Server cannot lift this stop.", "command", "system execution withdraw"),
+        ("client_exec_lift", "Lift the stop of this host", "Ends only a stop that was set here. Accounts are approved on the Server.", "command", "system execution configure"),
         ("back", "Back", "", "back", None),
     ),
     "client.system.updates": (
@@ -2242,30 +2277,29 @@ NAVIGATION_TREE = {
     ),
     "server.network_objects": (
         ("server_no_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
-        ("server_no_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
+        ("server_no_create", "Create or edit Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
         ("server_no_delete", "Delete Network Object", "Delete one Network Object that no Rule, Group or Remote Service uses.", "command", "unset network-object"),
         ("server_ng_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
-        ("server_ng_create", "Create Network Group", "Create a named group of existing Network Objects.", "command", "set network-group"),
+        ("server_ng_create", "Create or edit Network Group", "Create a named group of existing Network Objects.", "command", "set network-group"),
         ("server_ng_delete", "Delete Network Group", "Delete one Network Group; its Network Objects remain.", "command", "unset network-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.service_objects": (
         ("server_so_list", "Service Objects", "List named TCP, UDP and Fixed TCP service definitions.", "command", "show service-objects"),
-        ("server_so_create", "Create Service Object", "Define a named protocol and port for access rules or Remote Services.", "command", "set service-object"),
+        ("server_so_create", "Create or edit Service Object", "Define a named protocol and port for access rules or Remote Services.", "command", "set service-object"),
         ("server_so_delete", "Delete Service Object", "Delete one Service Object that no Rule, Group or Remote Service uses.", "command", "unset service-object"),
         ("server_sg_list", "Service Groups", "List groups of Service Objects.", "command", "show service-groups"),
-        ("server_sg_create", "Create Service Group", "Create a named group of existing Service Objects.", "command", "set service-group"),
+        ("server_sg_create", "Create or edit Service Group", "Create a named group of existing Service Objects.", "command", "set service-group"),
         ("server_sg_delete", "Delete Service Group", "Delete one Service Group; its Service Objects remain.", "command", "unset service-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.remote": (
         ("server_ra_list", "Rules", "List Remote Access Rules and their Rule-local state.", "command", "show remote-access"),
-        ("server_ra_create", "Create Remote Access rule", "Create or edit one Remote Access Rule; this does not start or stop the whole plane.", "command", "set remote-access"),
+        ("server_ra_create", "Create or edit Remote Access rule", "Create or edit one Remote Access Rule; this does not start or stop the whole plane.", "command", "set remote-access"),
         ("server_ra_delete", "Delete Remote Access rule", "Delete one Remote Access Rule after a review of what changes.", "command", "unset remote-access"),
-        ("server_ra_enable", "Start Remote Access", "Start Remote Access; requests are evaluated against the saved Rules.", "command", "set remote-access enabled"),
-        ("server_ra_disable", "Stop Remote Access (DENY ALL)", "Stop Remote Access; this means DENY ALL: every request is blocked, its open connections end, and saved Rules are kept but ignored. To turn off one Rule only: set remote-access <RULE> disabled", "command", "set remote-access disabled"),
-        ("server_ra_bypass", "Bypass Rules (ALLOW ALL)", "Keep Remote Access on but ignore its Rules; this means ALLOW ALL: every request is allowed and saved Rules are kept but ignored.", "command", "set remote-access enforcement bypass"),
-        ("server_ra_enforce", "Enforce Rules", "Make the saved Rules decide again after a bypass.", "command", "set remote-access enforcement enforce"),
+        ("server_ra_enable", "Apply access rules", "Start Remote Access, or end a bypass; requests are evaluated against the saved Rules.", "command", "set remote-access enabled"),
+        ("server_ra_disable", "Block all remote connections", "Stop Remote Access; this means DENY ALL: every request is blocked, its open connections end, and saved Rules are kept but ignored. To turn off one Rule only: set remote-access <RULE> disabled", "command", "set remote-access disabled"),
+        ("server_ra_bypass", "Allow all connections (ignore access rules)", "Keep Remote Access on but ignore its Rules; this means ALLOW ALL: every request is allowed and saved Rules are kept but ignored.", "command", "set remote-access enforcement bypass"),
         ("server_ra_test", "Test / Explain", "Evaluate a Remote Access request against current policy.", "command", "test remote-access"),
         ("back", "Back", "", "back", None),
     ),
@@ -2286,10 +2320,10 @@ NAVIGATION_TREE = {
     ),
     "server.ai.permissions": (
         ("server_ai_perm", "Permission Objects", "List named permission sets available to AI Access Rules.", "command", "show permission-objects"),
-        ("server_ai_perm_create", "Create Permission Object", "Name a set of permissions for AI Access Rules.", "command", "set permission-object"),
+        ("server_ai_perm_create", "Create or edit Permission Object", "Name a set of permissions for AI Access Rules.", "command", "set permission-object"),
         ("server_ai_perm_delete", "Delete Permission Object", "Delete one Permission Object that no Rule or Group uses.", "command", "unset permission-object"),
         ("server_ai_perm_groups", "Permission Groups", "List groups of Permission Objects.", "command", "show permission-groups"),
-        ("server_ai_perm_group_create", "Create Permission Group", "Create a named group of Permission Objects.", "command", "set permission-group"),
+        ("server_ai_perm_group_create", "Create or edit Permission Group", "Create a named group of Permission Objects.", "command", "set permission-group"),
         ("server_ai_perm_group_delete", "Delete Permission Group", "Delete one Permission Group; its Permission Objects remain.", "command", "unset permission-group"),
         ("back", "Back", "", "back", None),
     ),
@@ -2303,7 +2337,7 @@ NAVIGATION_TREE = {
     ),
     "server.internet": (
         ("server_ia_list", "Rules", "List Internet Access Rules and their Rule-local state.", "command", "show internet-access"),
-        ("server_ia_create", "Create Internet Access rule", "Create or edit one Internet Access Rule; this does not start or stop the whole plane.", "command", "set internet-access"),
+        ("server_ia_create", "Create or edit Internet Access rule", "Create or edit one Internet Access Rule; this does not start or stop the whole plane.", "command", "set internet-access"),
         ("server_ia_delete", "Delete Internet Access rule", "Delete one Internet Access Rule after a review of what changes.", "command", "unset internet-access"),
         ("server_ia_enable", "Start Internet Access", "Start Internet Access; requests are evaluated against the saved Rules.", "command", "set internet-access enabled"),
         ("server_ia_disable", "Stop Internet Access (DENY ALL)", "Stop Internet Access; this means DENY ALL: every request is blocked and saved Rules are kept but ignored. To turn off one Rule only: set internet-access <RULE> disabled", "command", "set internet-access disabled"),
@@ -2327,7 +2361,7 @@ NAVIGATION_TREE = {
     ),
     "server.system.configuration": (
         ("server_cfg_test", "Test Configuration", "Validate a ConfigurationBundle without applying it.", "command", "test configuration"),
-        ("server_cfg_diff", "Diff Configuration", "Compare a bundle with the current Server configuration.", "command", "system diff configuration"),
+        ("server_cfg_diff", "Diff Configuration", "Compare a bundle with the current Server configuration: the same plan as Test, one of the two is enough.", "command", "system diff configuration"),
         ("server_cfg_apply", "Apply Configuration", "Review and apply a validated ConfigurationBundle.", "command", "system apply configuration"),
         ("server_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
@@ -2341,7 +2375,8 @@ NAVIGATION_TREE = {
     ),
     "server.system.backup": (
         ("server_bak_create", "Create backup", "Create a consistent backup of Server configuration and state.", "command", "system backup"),
-        ("server_bak_restore", "Restore backup", "First validate read-only: system backup validate <PATH>", "workflow", "restore_backup"),
+        ("server_bak_validate", "Validate backup", "Check the format, checksums and version of an archive. Nothing is changed.", "workflow", "validate_backup"),
+        ("server_bak_restore", "Restore backup", "Validate it first: Validate backup, or system backup validate <PATH>. Replaces the state of this Server after a review.", "workflow", "restore_backup"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.updates": (

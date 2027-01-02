@@ -680,7 +680,7 @@ Each catalog example is a static seed, not a command to execute literally. Repla
 | `show managed-host-groups` | none | show managed-host-groups |
 | `show managed-host-group` | <GROUP> (required) | show managed-host-group edge |
 | `show enrollments` | none | show enrollments |
-| `show enrollment` | <ENROLLMENT> (required) | show enrollment enr_example |
+| `show enrollment` | <ENROLLMENT> (required) | show enrollment 0011223344556677 |
 | `set managed-host-group` | <GROUP> (optional); tail=any; enumerate from installed help | set managed-host-group edge ; set managed-host-group edge name edge-sites |
 | `set enrollment` | <MODE> (optional): zero-touch, manual, bulk; tail=flags; enumerate from installed help | set enrollment ; set enrollment zero-touch ; set enrollment manual ; set enrollment bulk |
 | `set enrollment bulk` | tail=flags; enumerate from installed help | set enrollment bulk |
@@ -714,8 +714,8 @@ Each catalog example is a static seed, not a command to execute literally. Repla
 | `menu` | none | menu |
 | `help` | tail=any; enumerate from installed help | help ; help remote-services ; help workflows |
 | `exit` | none | exit |
-| `show remote-access` | tail=any; enumerate from installed help | show remote-access |
-| `show internet-access` | tail=any; enumerate from installed help | show internet-access |
+| `show remote-access` | <RULE> (optional); tail=any; enumerate from installed help | show remote-access ; show remote-access allow-partner |
+| `show internet-access` | <RULE> (optional); tail=any; enumerate from installed help | show internet-access ; show internet-access github-https |
 | `show ai-access` | <RULE> (optional); tail=any; enumerate from installed help | show ai-access ; show ai-access readonly-support |
 | `set remote-access` | RULE (required); tail=any; enumerate from installed help | set remote-access <RULE> ; set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled ; set remote-access allow-partner mode whitelist source partner-office destination ubuntu-prod service ssh enabled expires 24h ; set remote-access enabled ; set remote-access disabled |
 | `set remote-access enabled` | none | set remote-access enabled |
@@ -725,7 +725,7 @@ Each catalog example is a static seed, not a command to execute literally. Repla
 | `set internet-access` | RULE (required); tail=any; enumerate from installed help | set internet-access <RULE> ; set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled ; set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled expires 24h ; set internet-access enabled ; set internet-access disabled |
 | `set internet-access enabled` | none | set internet-access enabled |
 | `set internet-access disabled` | none | set internet-access disabled |
-| `set ai-access` | RULE (optional); tail=any; enumerate from installed help | set ai-access ; set ai-access <RULE> ; set ai-access allow-ops source automation-ai destination production-servers permission operations enabled ; set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled ; set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled expires 24h ; set ai-access enabled ; set ai-access disabled |
+| `set ai-access` | RULE (optional); tail=any; enumerate from installed help | set ai-access ; set ai-access <RULE> ; set ai-access allow-ops source automation-ai destination ubuntu-prod permission operations execution host-default paths '/**' enabled ; set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled ; set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled expires 24h ; set ai-access enabled ; set ai-access disabled |
 | `set ai-access enabled` | none | set ai-access enabled |
 | `set ai-access disabled` | none | set ai-access disabled |
 | `unset remote-access` | <RULE> (required); tail=any; enumerate from installed help | unset remote-access <RULE> |
@@ -813,4 +813,4 @@ Each catalog example is a static seed, not a command to execute literally. Repla
 | `show proxy` | none | show proxy |
 | `unset proxy` | none | unset proxy |
 
-**Static inventory:** 116 original IDs, 102 CLI-only retained IDs, 359 criterion groups, 137 public command paths and 245 catalog example entries. All 10 Direct AI administration companion cells are additional requirements for the combined CLI campaign. Actual executed coverage remains NOT_RUN until installed-host receipts exist.
+**Static inventory:** 116 original IDs, 102 CLI-only retained IDs, 359 criterion groups, 137 public command paths and 247 catalog example entries. All 10 Direct AI administration companion cells are additional requirements for the combined CLI campaign. Actual executed coverage remains NOT_RUN until installed-host receipts exist.

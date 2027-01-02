@@ -74,12 +74,12 @@ def hux_srv_004(env: ScenarioEnv) -> None:
     s = _srv(env)
     text = s.catalog_menu()
     expect_any(text, ("Remote Access", "Internet Access", "remote-access", "internet-access"))
-    # Remote Service creation belongs on Agent — menu should not imply Server ownership without guidance
+    # The Server is the first place to manage the Remote Services of a Managed Host; the menu names whose they are.
     if "Remote Service" in text or "remote-service" in text:
         expect_any(
             text,
-            ("Agent Host", "Agent"),
-            message="Server menu mentions Remote Service without Agent Host context",
+            ("Managed Host",),
+            message="Server menu mentions Remote Service without the Managed Host that it belongs to",
         )
 
 

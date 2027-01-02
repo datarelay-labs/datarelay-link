@@ -81,6 +81,8 @@ bootstrap_hostname
 
 If installation allows a domain to be selected as the product public identity, that choice must be used consistently by generated bootstrap/Zero-Touch links and other user-facing URLs according to current implementation.
 
+With a Public DNS hostname the Server installation asks once for the "Enrollment address": the IP or that hostname, for the enrollment commands that this Server creates and for the management service of the Agents. It is not the publication domain of web services, and the Bootstrap hostname is a separate setting for the first download only.
+
 Changing a friendly Remote Service hostname alias must not silently change management identity.
 
 New or changed aliases must be fully qualified DNS names. `localhost`, `.localhost`,
@@ -315,7 +317,7 @@ Data Relay Link does not silently create or modify:
 
 - cloud security groups;
 - customer firewall/NAT/DNAT rules;
-- DNS-provider records, except the TXT record that proves a wildcard certificate when you store a DNS token for it;
+- DNS-provider records. The address records of published names are yours to create. The one exception is the TXT record that proves a wildcard certificate when you store a DNS token for it: it is made for the request and removed afterwards;
 - OS users/passwords, except the locked service accounts that the product creates for its own programs;
 - SSH server configuration;
 - TLS certificates of your applications (the product keeps its own management, MCP and web publishing certificates).

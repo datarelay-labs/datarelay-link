@@ -210,7 +210,7 @@ function Invoke-FrpInteractivePendingWebWizard {
         }
         if ($choice -ne '2') { continue }
         Write-Host '  1. Destination  2. Service  3. Desired state'
-        Write-Host '  4. Application  5. Hostname  6. Public scheme / TLS'
+        Write-Host '  4. Application  5. Public hostname  6. Public scheme / TLS'
         Write-Host '  7. Origin Host  8. Origin TLS name  9. Origin trust  0. Back'
         $edit=Read-FrpInteractiveLine -Prompt 'Edit field: ' -NoCompletion
         if ($null -eq $edit) { Write-Host 'No changes were applied.'; return }
@@ -234,7 +234,7 @@ function Invoke-FrpInteractivePendingWebWizard {
                 if ($value) {$candidate['application']=$value.ToLowerInvariant()}
             }
             '5' {
-                $value=Read-FrpInteractiveLine -Prompt 'Hostname (auto, a name such as portal, or a full DNS name; blank preserves): ' -NoCompletion
+                $value=Read-FrpInteractiveLine -Prompt 'Public hostname of the web service (auto, a name such as portal, or a full DNS name; blank preserves): ' -NoCompletion
                 if ($value -ieq 'auto') {
                     $candidate['hostnameIntent']='auto'
                     $candidate.Remove('publicHostname')
@@ -311,7 +311,7 @@ function Invoke-FrpInteractiveRemoteWizard {
     if (-not $dest) { $dest = $destDefault }
     $serviceDefault = ''
     if ($existing) { $serviceDefault = [string]$existing.service_object }
-    $service = Read-FrpInteractiveLine -Prompt "Service Object [$serviceDefault]: " -NoCompletion
+    $service = Read-FrpInteractiveLine -Prompt $(if ($serviceDefault) { "Service Object [$serviceDefault]: " } else { 'Service Object, as named on the Server (such as ssh): ' }) -NoCompletion
     if ($null -eq $service) { return }
     if (-not $service) { $service = $serviceDefault }
     if (-not $service) { Write-Host 'ERROR: Service Object is required. No changes were applied.'; return }
@@ -370,74 +370,106 @@ function Invoke-FrpInteractiveRemoteWizard {
     Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('set','remote-service',$Name,'destination',$dest,'service',$service,'publication','port',$enabled)
 }
 
+# The menu of the Linux Agent with what this platform supports. Kind: submenu, command, ask (a value completes the
+# command) or wizard. Every command is one of the command line.
+function Get-FrpInteractiveMenuItems {
+    param([string]$Menu)
+    function Item { param($Label, $Kind, $Target, $Help, $Prompt = '') [pscustomobject]@{ Label = $Label; Kind = $Kind; Target = $Target; Help = $Help; Prompt = $Prompt } }
+    switch ($Menu) {
+        'Data Relay Link - Agent Host' {
+            Item 'Remote Services' 'submenu' 'Remote Services' 'List, create, change and delete the services of this host.'
+            Item 'Agent' 'submenu' 'Agent' 'Pause, resume, restart, autostart and synchronize.'
+            Item 'Configuration' 'submenu' 'Configuration' 'Test, compare, apply and export a ConfigurationBundle.'
+            Item 'System' 'submenu' 'System' 'Status, diagnostics, proxy, AI execution, updates and support.'
+            Item 'Help' 'command' 'help' 'The commands of this host.'
+        }
+        'Remote Services' {
+            Item 'List Remote Services' 'command' 'show remote-services' 'Shows the services and their state.'
+            Item 'Create or change Remote Service' 'wizard' '' 'A new name creates a service, an existing name changes it.'
+            Item 'Show Remote Service' 'ask' 'show remote-service' 'Shows one service.' 'Remote Service name'
+            Item 'Delete Remote Service' 'ask' 'unset remote-service' 'Deletes one service after a confirmation.' 'Remote Service name'
+        }
+        'Agent' {
+            Item 'Show Agent' 'command' 'show agent' 'Shows the state and the version of the Agent.'
+            Item 'Pause' 'command' 'system pause' 'Stops the Agent; active connections may be interrupted.'
+            Item 'Resume' 'command' 'system resume' 'Starts the Agent again, with automatic startup.'
+            Item 'Restart' 'command' 'system restart' 'Restarts the Agent; active connections may be interrupted.'
+            Item 'Autostart' 'submenu' 'Autostart' 'Whether the Agent starts with Windows.'
+            Item 'Synchronize Remote Services' 'command' 'system synchronize' 'Brings this Agent and the Server to the same state.'
+        }
+        'Autostart' {
+            Item 'Show Autostart' 'command' 'system autostart' 'Shows the present setting.'
+            Item 'Enable Autostart' 'command' 'system autostart enable' 'The Agent starts with Windows.'
+            Item 'Disable Autostart' 'command' 'system autostart disable' 'It does not start with Windows; now it keeps running.'
+        }
+        'Configuration' {
+            Item 'Test Configuration' 'ask' 'test configuration' 'Checks a file and shows what it would change.' 'Configuration file'
+            Item 'Diff Configuration' 'ask' 'system diff configuration' 'The same plan as Test; one of the two is enough.' 'Configuration file'
+            Item 'Apply Configuration' 'ask' 'system apply configuration' 'Shows the plan, asks and applies it.' 'Configuration file'
+            Item 'Export Configuration' 'ask' 'system export configuration' 'Writes the present configuration to a new file.' 'Configuration file'
+        }
+        'System' {
+            Item 'Status' 'command' 'show status' 'Shows the state and the connection.'
+            Item 'Connection Information' 'command' 'system info' 'Shows the address of the Server and the connection.'
+            Item 'Diagnostics' 'command' 'system diagnostics' 'Checks the configuration and the services of this host.'
+            Item 'Proxy' 'command' 'show proxy' 'Shows the proxy that this Agent uses to reach the Server.'
+            Item 'Set proxy' 'ask' 'set proxy' 'Uses an HTTP proxy to reach the Server; the connection restarts.' 'Proxy URL such as http://proxy.example:8080'
+            Item 'Remove proxy' 'command' 'unset proxy' 'Reaches the Server without a proxy; the connection restarts.'
+            Item 'AI execution on this host' 'submenu' 'AI execution on this host' 'What the Server approved here, and the stop of this host.'
+            Item 'Support Bundle' 'command' 'system support-bundle' 'Collects diagnostic information for support.'
+            Item 'Version Information' 'command' 'system version' 'Shows the installed versions.'
+            Item 'Updates' 'submenu' 'Updates' 'Updates Data Relay Link or the Relay Engine (FRP).'
+            Item 'Uninstall Data Relay Link' 'command' 'system uninstall' 'Removes Data Relay Link from this host.'
+        }
+        'AI execution on this host' {
+            Item 'Show the state' 'command' 'system execution status' 'What the Server approved, and whether this host blocks AI commands.'
+            Item 'Stop AI commands on this host' 'command' 'system execution withdraw' 'For an emergency; the Server cannot lift this stop.'
+            Item 'Lift the stop of this host' 'command' 'system execution configure' 'Ends only a stop that was set here. Accounts are approved on the Server.'
+        }
+        'Updates' {
+            Item 'Update Data Relay Link' 'command' 'system update product' 'Installs a verified update.'
+            Item 'Update Relay Engine (FRP)' 'command' 'system update engine' 'Installs a verified Relay Engine.'
+        }
+    }
+}
+
 function Invoke-FrpInteractiveMenu {
-    param([string]$Entry)
+    param([string]$Entry, [string]$Menu = '')
+    $root = -not $Menu
+    if ($root) { $Menu = 'Data Relay Link - Agent Host'; $script:FrpMenuInputEnded = $false }
+    $items = @(Get-FrpInteractiveMenuItems -Menu $Menu)
     while ($true) {
         Write-Host ''
-        Write-Host 'Data Relay Link - Agent Host'
-        Write-Host '  1. Remote Services'
-        Write-Host '  2. Agent'
-        Write-Host '  3. Configuration'
-        Write-Host '  4. System'
-        Write-Host '  5. Help'
-        Write-Host '  0. Back / Exit'
+        Write-Host $Menu
+        for ($i = 0; $i -lt $items.Count; $i++) { Write-Host ('  {0}. {1}' -f ($i + 1), $items[$i].Label) }
+        Write-Host $(if ($root) { '  0. Back / Exit' } else { '  0. Back' })
+        Write-Host '  ?. Help'
         $choice = Read-FrpInteractiveLine -Prompt 'Select: ' -NoCompletion
-        if ($null -eq $choice -or $choice -eq '0' -or $choice -ieq 'exit') { return }
-        switch ($choice) {
-            '1' {
-                Write-Host '  1. List Remote Services'
-                Write-Host '  2. Create / edit Remote Service'
-                Write-Host '  3. Show Remote Service'
-                Write-Host '  4. Remove Remote Service'
-                Write-Host '  0. Back'
-                $action = Read-FrpInteractiveLine -Prompt 'Select: ' -NoCompletion
-                if ($null -eq $action) { return }
-                switch ($action) {
-                    '1' { Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('show','remote-services') }
-                    '2' { Invoke-FrpInteractiveRemoteWizard -Entry $Entry }
-                    { $_ -in @('3','4') } {
-                        $name = Read-FrpInteractiveLine -Prompt 'Remote Service name: ' -NoCompletion
-                        if ($name) {
-                            $verb = if ($action -eq '3') {'show'} else {'unset'}
-                            Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @($verb,'remote-service',$name)
-                        }
-                    }
-                }
-            }
-            '2' { Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('show','agent') }
-            '3' {
-                Write-Host '  1. Test configuration'
-                Write-Host '  2. Export configuration'
-                Write-Host '  3. Diff configuration'
-                Write-Host '  4. Apply configuration'
-                Write-Host '  0. Back'
-                $action = Read-FrpInteractiveLine -Prompt 'Select: ' -NoCompletion
-                if ($null -eq $action) { return }
-                if ($action -in @('1','2','3','4')) {
-                    $file = Read-FrpInteractiveLine -Prompt 'Configuration file: ' -NoCompletion
-                    if ($file) {
-                        if ($action -eq '1') { Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('test','configuration',$file) }
-                        else {
-                            $op = @{'2'='export';'3'='diff';'4'='apply'}[$action]
-                            Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('system',$op,'configuration',$file)
-                        }
-                    }
-                }
-            }
-            '4' {
-                $ops = @('info','version','diagnostics','synchronize','pause','resume','restart','autostart','autostart enable','autostart disable','update product','update engine','support-bundle','execution status','execution configure','execution withdraw','uninstall')
-                for ($i=0; $i -lt $ops.Count; $i++) { Write-Host ("  {0}. {1}" -f ($i+1),$ops[$i]) }
-                Write-Host '  0. Back'
-                $action = Read-FrpInteractiveLine -Prompt 'Select: ' -NoCompletion
-                if ($null -eq $action) { return }
-                $number = 0
-                if ([int]::TryParse($action,[ref]$number) -and $number -gt 0 -and $number -le $ops.Count) {
-                    Invoke-FrpInteractiveCommand -Entry $Entry -Tokens (@('system') + $ops[$number-1].Split(' '))
-                }
-            }
-            '5' { Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('help') }
-            default { Write-Host 'Invalid selection.' }
+        if ($null -eq $choice) { $script:FrpMenuInputEnded = $true; return }
+        $choice = $choice.Trim()
+        if ($choice -eq '0' -or ($root -and $choice -ieq 'exit')) { return }
+        if ($choice -eq '?') {
+            foreach ($item in $items) { Write-Host ('  {0}  {1}' -f $item.Label.PadRight(32), $item.Help) }
+            continue
         }
+        $number = 0
+        if ($choice -notmatch '^[0-9]{1,3}$' -or -not [int]::TryParse($choice, [ref]$number) -or $number -lt 1 -or $number -gt $items.Count) {
+            Write-Host ('ERROR: Invalid selection. Enter a number from 1 to {0}, 0 to {1}, or ? for help.' -f $items.Count, $(if ($root) { 'leave the menu' } else { 'go back' }))
+            continue
+        }
+        $item = $items[$number - 1]
+        switch ($item.Kind) {
+            'submenu' { Invoke-FrpInteractiveMenu -Entry $Entry -Menu $item.Target }
+            'wizard' { Invoke-FrpInteractiveRemoteWizard -Entry $Entry }
+            'command' { Invoke-FrpInteractiveCommand -Entry $Entry -Tokens $item.Target.Split(' ') }
+            'ask' {
+                $value = Read-FrpInteractiveLine -Prompt ('{0} (0 or empty cancels): ' -f $item.Prompt) -NoCompletion
+                if ($null -eq $value) { $script:FrpMenuInputEnded = $true }
+                elseif (-not $value.Trim() -or $value.Trim() -eq '0') { Write-Host 'Cancelled. No changes were applied.' }
+                else { Invoke-FrpInteractiveCommand -Entry $Entry -Tokens ($item.Target.Split(' ') + $value.Trim()) }
+            }
+        }
+        if ($script:FrpMenuInputEnded) { return }
     }
 }
 

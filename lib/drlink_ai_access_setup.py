@@ -26,12 +26,13 @@ from drlink_v24_wizard import (
 # Label, Permission Object, its permissions, and what it means for the hosts.
 PROFILES = (
     ("Read Only", "profile-read-only", READ_ONLY,
-     "look at host information, processes and files; change nothing"),
+     "view host information, processes and files"),
     ("Run Commands", "profile-run-commands", READ_ONLY | {"command-exec"},
-     "Read Only, and run commands with all rights of the OS account; commands can change the host"),
-    ("Run Commands & Manage Files", "profile-full-management", frozenset(v24.PERMISSIONS),
-     "Run Commands, and write, upload, download and delete files"),
+     "read and run commands as the approved OS account"),
+    ("Full Access", "profile-full-management", frozenset(v24.PERMISSIONS),
+     "all available permissions, including file management"),
 )
+FORMER_LABELS = {"run commands & manage files": "Full Access"}     # typed by scripts of earlier versions
 CUSTOM = "Custom (Advanced)"
 TARGET_SERVER = "This DRLink Server (MCP Server)"
 TARGET_ALL = "All Trusted Managed Hosts"
@@ -131,7 +132,7 @@ def _platform_counts(plane, hosts) -> str:
 def _host_choice(plane, name, client):
     profile = reported_profile(client)
     platform = _platform(plane, client)
-    return "%s \u2014 %s, %s, %s" % (name, _PLATFORM_NAMES.get(platform, platform), plane.managed_host_connectivity(client), {
+    return "%s %s \u2014 %s, %s, %s" % (name, wizard.os_hostname(client), _PLATFORM_NAMES.get(platform, platform), plane.managed_host_connectivity(client), {
         "windows": "AI operations only through a Rule of this one host", "macos": "no AI commands or file operations"}.get(
             platform, "runs as %s" % profile["default"] if profile else "no account for AI commands approved yet"))
 
@@ -218,13 +219,14 @@ def _profile_of(capabilities):
 def _permission_step(plane, io, present=None) -> dict:
     """{"label", "name", "capabilities", "new"}: an existing definition is used again whenever one fits."""
     labels = {"%s \u2014 %s" % (label, text): (label, name, permissions) for label, name, permissions, text in PROFILES}
-    custom = "%s \u2014 choose each permission, or an existing Permission Object or Group" % CUSTOM
+    custom = "%s \u2014 choose individual permissions or an existing permission set" % CUSTOM
     default = None
     if present:
         profile = _profile_of(present["capabilities"])
         default = next((text for text, item in labels.items() if item[0] == profile), custom)
     choice = _ask_choice(io, "Permissions", list(labels) + [custom], default=default, aliases={
-        **{item[0].casefold(): text for text, item in labels.items()}, "custom": custom})
+        **{item[0].casefold(): text for text, item in labels.items()}, "custom": custom,
+        **{former: text for former, label in FORMER_LABELS.items() for text, item in labels.items() if item[0] == label}})
     if choice != custom:
         label, name, permissions = labels[choice]
         if present and frozenset(present["capabilities"]) == permissions:
@@ -413,7 +415,7 @@ def _rule_name(plane, values) -> str:
     target = values["target"]
     where = {TARGET_SERVER: "server", TARGET_ALL: "all-hosts"}.get(target["kind"]) or _slug(
         target["new_group"]["name"] if target["new_group"] else re.sub(r"^(Managed Host|Network) Group ", "", target["label"]))
-    what = {"Read Only": "read", "Run Commands": "run", "Run Commands & Manage Files": "manage"}.get(
+    what = {"Read Only": "read", "Run Commands": "run", "Full Access": "manage"}.get(
         _profile_of(values["permission"]["capabilities"]), "custom")
     base = ("%s-%s" % (_slug(values["identity"])[:24].strip("-"), where[:28].strip("-")) or "rule") + "-" + what
     name, number = base, 1
@@ -501,7 +503,7 @@ def _review_lines(plane, values, existing) -> list:
     lines = ["Operation       : %s" % ("Change Rule" if existing is not None else "New Rule"), "Rule name       : %s" % values["name"]]
     lines += ["%-16s: %s" % item for item in _summary(values).items()]
     if values["expires"] and values["expires"] != "never":
-        lines.append("Expires         : %s" % expiry.format_expiry(values["ends"]))
+        lines += ["Expires         : %s" % expiry.format_expiry(values["ends"]), "  " + wizard.EXPIRY_NOTE]
     elif values["expires"] == "never":
         lines.append("Expires         : permanent")
     elif existing is not None and existing["expires_at"]:

@@ -226,9 +226,11 @@ if not rows:
     print('  none')
 elif alias and alias != server:
     print('  The Server is also reached as %s.' % server)
+if rows:
+    print('  Who may connect to an address is decided by Remote Access on the Server.')
 PY
   echo
-  echo "Remote access and AI execution of this host are managed on the Server."
+  frp_client_print_managed_on_server
   echo
   echo "Stop the Agent   : sudo drlink system pause     (start it again: sudo drlink system resume)"
   echo "Remove the Agent : sudo drlink system uninstall"

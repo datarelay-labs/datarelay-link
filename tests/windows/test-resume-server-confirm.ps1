@@ -116,7 +116,8 @@ try {
         Assert-FrpEqual $machineId (Get-FrpOrCreateClientId) "$case keeps the machine id"
         # The end of an installation is the same as on Linux: state, addresses, where it is managed, stop and remove.
         foreach ($part in @('Data Relay Link Agent setup complete.', "`nAgent  : Installed`nServer : Registered`n", "`nRemote Services`n  ",
-                'Remote access and AI execution of this host are managed on the Server.', "`nStop the Agent   : drlink system pause",
+                'Remote access and AI execution of this host are managed on the Server.', "`nNext, on the Server: sudo drlink set managed-host",
+                '  Who may connect to an address is decided by Remote Access on the Server.', "`nStop the Agent   : drlink system pause",
                 "`nRemove the Agent : drlink system uninstall")) { Assert-FrpHas $run.Text $part "$case ends with the setup screen" }
         Assert-FrpHas $run.Text "Remote Services`n  RDP  mstsc /v:new.example.test:" "$case shows its addresses"
         Assert-FrpTrue (-not $run.Text.Contains('ENROLL ONCE')) "$case says nothing else"

@@ -427,15 +427,39 @@ echo "HOSTNAME=[$FRP_PUBLIC_HOSTNAME] ENROLLMENT=[$FRP_ENROLLMENT_PUBLIC_HOST] U
     def test_without_a_name_everything_uses_the_address(self):
         text = self.settings()
         self.assertIn("Public DNS hostname: not configured", text)
-        self.assertNotIn("Public URL identity", text)
+        self.assertNotIn("Enrollment address", text)
         self.assertRegex(text, r"HOSTNAME=\[\] ENROLLMENT=\[203\.0\.113\.10\] URL=\[https://203\.0\.113\.10:6099/enroll\]")
 
     def test_with_a_name_the_answer_decides_the_enrollment_address(self):
         for choice, host in (("1", "203.0.113.10"), ("2", "remote.example.com")):
             with self.subTest(choice=choice):
                 text = self.settings(Public_DNS_="remote.example.com", Select_1_or_2=choice)
-                self.assertIn("Public URL identity", text)
+                self.assertIn("Enrollment address", text)
                 self.assertRegex(text, r"ENROLLMENT=\[%s\] URL=\[https://%s[:/]" % (host, host))
+
+    def test_another_answer_than_1_or_2_is_asked_again(self):
+        """3, or a typing error, was taken for the DNS hostname."""
+        for typed, host in ((("3", "x", "1"), "203.0.113.10"), (("yes", "2"), "remote.example.com"), ((" 1 ",), "203.0.113.10"), ((), "remote.example.com")):
+            with self.subTest(typed=typed):
+                with tempfile.NamedTemporaryFile("w", suffix=".answers") as answers:
+                    answers.write("".join(line + "\n" for line in typed))
+                    answers.flush()
+                    line = '$(v="$(sed -n 1p %s)"; sed -i 1d %s; printf "%%s" "${v:-$2}")' % (answers.name, answers.name)
+                    text = self.settings(Public_DNS_="remote.example.com", Select_1_or_2=line)
+                self.assertRegex(text, r"ENROLLMENT=\[%s\]" % re.escape(host))
+                self.assertEqual(text.split("Deployment", 1)[0].count("Enter 1 or 2."), max(0, len(typed) - 1), text)
+
+    def test_the_dialog_says_which_dns_record_is_ever_made(self):
+        """"does not create or manage DNS records" was not true: a wildcard certificate makes a TXT record and removes it."""
+        text = self.settings()
+        self.assertNotIn("does not create or manage DNS records", text)
+        self.assertIn("does not create the address records of your names", text)
+        self.assertIn("temporary TXT record", text)
+
+    def test_the_enrollment_address_says_what_it_is_for(self):
+        text = self.settings(Public_DNS_="remote.example.com", Select_1_or_2="2")
+        for phrase in ("enrollment commands", "not the publication domain"):
+            self.assertIn(phrase, text)
 
     def test_the_dialog_calls_the_ports_what_the_product_calls_them(self):
         text = self.settings()

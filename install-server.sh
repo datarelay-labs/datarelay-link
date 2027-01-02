@@ -1300,7 +1300,8 @@ resolve_server_settings() {
       echo
       echo "Press Enter to leave Public DNS hostname not configured."
       echo
-      echo "Data Relay Link does not create or manage DNS records."
+      echo "Data Relay Link does not create the address records of your names. Only an"
+      echo "optional wildcard certificate makes a temporary TXT record, and removes it."
       prompt "Public DNS hostname [optional]" "" FRP_PUBLIC_HOSTNAME
       echo
       if [[ -n "${FRP_PUBLIC_HOSTNAME}" ]]; then
@@ -1335,11 +1336,12 @@ resolve_server_settings() {
       if frp_has_tty && [[ "${EXISTING_SERVER_CONFIG:-}" != "1" ]] && \
          [[ -z "${FRP_ALLOCATOR_PUBLIC_URL:-}" && -z "${EXISTING_ALLOCATOR_URL:-}" ]]; then
         echo
-        echo "Public URL identity"
-        echo "-------------------"
-        echo "Choose once. This hostname or IP is used for Enrollment / Management"
-        echo "HTTPS, for the installer that this Server hands out, for enrollment"
-        echo "commands and for the links in status and help. It is not asked again."
+        echo "Enrollment address"
+        echo "------------------"
+        echo "The enrollment commands that this Server creates name this address, and"
+        echo "Agents use it to enroll and to reach the management service. Choose once;"
+        echo "it is not asked again. It is not the publication domain of web services,"
+        echo "and a Bootstrap hostname is a separate, optional setting."
         echo
         echo "1) Public IP"
         echo "   ${FRP_PUBLIC_IP}"
@@ -1347,11 +1349,16 @@ resolve_server_settings() {
         echo "   ${FRP_PUBLIC_HOSTNAME}"
         echo
         local enroll_choice=""
-        prompt "Select 1 or 2" "2" enroll_choice
-        case "$enroll_choice" in
-          1) FRP_ENROLLMENT_PUBLIC_HOST="$FRP_PUBLIC_IP" ;;
-          *) FRP_ENROLLMENT_PUBLIC_HOST="$FRP_PUBLIC_HOSTNAME" ;;
-        esac
+        while true; do
+          enroll_choice=""
+          prompt "Select 1 or 2" "2" enroll_choice
+          case "${enroll_choice//[[:space:]]/}" in
+            1) FRP_ENROLLMENT_PUBLIC_HOST="$FRP_PUBLIC_IP" ;;
+            2) FRP_ENROLLMENT_PUBLIC_HOST="$FRP_PUBLIC_HOSTNAME" ;;
+            *) echo "Enter 1 or 2."; continue ;;
+          esac
+          break
+        done
       else
         # Non-interactive / reinstall without persisted identity: prefer DNS hostname.
         FRP_ENROLLMENT_PUBLIC_HOST="$FRP_PUBLIC_HOSTNAME"
@@ -2272,7 +2279,9 @@ PY
 # It never creates enrollment credentials or changes TLS/NGINX config.
 frp_report_zero_touch_readiness() {
   local result="" command_path="$BASE_DIR/tools/frp-create-client"
+  FRP_ZERO_TOUCH_READINESS=NOT_READY
   if frp_server_test_mode; then
+    FRP_ZERO_TOUCH_READINESS=NOT_CHECKED
     printf 'Zero-Touch HTTPS readiness: NOT_CHECKED (isolated installation test)\n'
     return 0
   fi
@@ -2281,6 +2290,7 @@ frp_report_zero_touch_readiness() {
     return 0
   fi
   if result="$(timeout 16 python3 "$command_path" --preflight-zero-touch --platform linux 2>&1)"; then
+    FRP_ZERO_TOUCH_READINESS=READY
     echo 'Zero-Touch HTTPS readiness: READY (read-only, no ticket issued)'
   else
     echo 'Zero-Touch HTTPS readiness: NOT_READY (no ticket issued)'
@@ -2289,6 +2299,39 @@ frp_report_zero_touch_readiness() {
     echo '  Check the CA of this Server, installer reachability and downstream TLS trust.'
     echo '  Recheck before issuing a ticket: sudo drlink set enrollment zero-touch'
   fi
+}
+
+# The Server is installed either way; whether it can enroll hosts now is a fact of its own.
+frp_print_next_steps() {
+  echo
+  echo "Everyday management (start here):"
+  echo "  sudo drlink"
+  echo "  Then type help or ? inside the CLI."
+  echo
+  if [[ "${FRP_ZERO_TOUCH_READINESS:-}" == NOT_READY ]]; then
+    echo "The Server is installed, but it cannot enroll hosts by Zero-Touch yet."
+    echo "  1. Correct what is named above under Zero-Touch HTTPS readiness."
+    echo "  2. Check the Server: sudo drlink system diagnostics"
+    echo "  3. Then connect the first Managed Host:"
+    echo "  sudo drlink set enrollment zero-touch"
+  else
+    echo "Connect the first Managed Host (Zero-Touch preferred):"
+    echo "  sudo drlink set enrollment zero-touch"
+    echo "  # or: sudo drlink set enrollment manual"
+  fi
+  cat <<EOF
+
+Useful checks:
+  sudo drlink show status
+  sudo drlink system diagnostics
+  sudo drlink show managed-hosts
+  sudo drlink help
+
+Backup:
+  sudo drlink system backup
+
+============================================================
+EOF
 }
 
 frp_print_nat_summary() {
@@ -3587,7 +3630,6 @@ Enrollment HTTPS  : ${FRP_ALLOCATOR_PUBLIC_URL}
 Link Control      : TCP/${FRP_CONTROL_PUBLIC_PORT}
 Link Control via  : ${FRP_TRANSPORT}
 Link Control local: TCP/${FRP_CONTROL_LISTEN_PORT} (${FRP_CONTROL_BIND_ADDR})
-Enrollment public : ${FRP_ALLOCATOR_PUBLIC_URL}
 Enrollment local  : TCP/${FRP_ALLOCATOR_LISTEN_PORT} (${FRP_LISTEN_HOST})
 Service range     : TCP/${FRP_PORT_START}-${FRP_PORT_END}
 TLS CA SHA256     : ${CA_FINGERPRINT}
@@ -3615,26 +3657,7 @@ EOF2
   fi
   frp_print_nat_summary
   frp_report_zero_touch_readiness
-  cat <<EOF2
-Everyday management (start here):
-  sudo drlink
-  Then type help or ? inside the CLI.
-
-Connect the first Managed Host (Zero-Touch preferred):
-  sudo drlink set enrollment zero-touch
-  # or: sudo drlink set enrollment manual
-
-Useful checks:
-  sudo drlink show status
-  sudo drlink system diagnostics
-  sudo drlink show managed-hosts
-  sudo drlink help
-
-Backup:
-  sudo drlink system backup
-
-============================================================
-EOF2
+  frp_print_next_steps
 }
 
 frp_server_usage() {

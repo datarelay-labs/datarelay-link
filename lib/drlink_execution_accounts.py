@@ -140,6 +140,11 @@ STATES = {
 }
 
 
+def _there(text, windows):
+    """A command for the host itself: an administrator of Windows has no ``sudo``."""
+    return text.replace("sudo drlink", "drlink") if windows else text
+
+
 def _present_policy(found, windows):
     """What counts on the host now or is on its way there, in the form of a decision."""
     if found["state"] in ("approved", "pending", "refused", "changed", "blocked") and found["decision"]:
@@ -171,7 +176,7 @@ def _account_lines(policy, windows) -> list:
 def status_lines(plane, client) -> list:
     found, windows = host_execution(plane, client), _platform(plane, client) == "windows"
     lines = ["%s: %s" % (MENU, client["label"] or client["id"]),
-             "State        : %s%s" % (STATES[found["state"]], ". " + found["reason"] if found["reason"] else "")]
+             "State        : %s%s" % (_there(STATES[found["state"]], windows), ". " + found["reason"] if found["reason"] else "")]
     policy = _present_policy(found, windows)
     if policy:
         lines += _account_lines(policy, windows)
@@ -272,8 +277,11 @@ def _approve_step(plane, io, client) -> None:
     policy = None
     while True:
         if policy is None:
+            if not windows:
+                _emit(io, "Accounts reported by the Agent of %s %s%s" % (name, wizard.os_hostname(client), (
+                    ", last heartbeat %s" % client["agent_heartbeat_at"] if client["agent_heartbeat_at"] else "")))
             policy = _windows_choice(io, before) if windows else _choose(
-                io, "Which account may AI commands use on %s?" % name, managed["accounts"], before)
+                io, "Which OS account should AI commands run as on %s?" % name, managed["accounts"], before)
         reviewed = checked_policy(policy, managed, windows=windows)
         lines = ["Host         : %s" % name] + _account_lines(policy, windows) + [
             "", "Effect:", "  AI operations that an AI Access Rule allows may run on %s as %s." % (name, " or ".join(policy["accounts"]))]
@@ -281,7 +289,7 @@ def _approve_step(plane, io, client) -> None:
         if found["state"] == "local":
             lines.append("  It replaces the approval that was made on the host itself.")
         if managed["blocked"]:
-            lines.append("  The host is blocked by its own administrator. Nothing runs there until that is lifted on the host: " + UNBLOCK_THERE)
+            lines.append("  The host is blocked by its own administrator. Nothing runs there until that is lifted on the host: " + _there(UNBLOCK_THERE, windows))
         action = wizard._review_menu(io, WizardSession("ai-execution", name, "create"), lines)
         if action == "cancel":
             raise WizardCancelled()
@@ -390,7 +398,7 @@ def approve_step(plane, io, hosts) -> None:
         account in found and 1000 <= found[account]["uid"] < 60000 for found in reported.values())]
     if not common:
         raise ControlPlaneError("These hosts share no ordinary account. Approve each one: sudo drlink set managed-host")
-    account = _ask_choice(io, "Which account may AI commands use on these hosts?", common)
+    account = _ask_choice(io, "Which OS account should AI commands run as on these hosts?", common)
     reviewed = {name: checked_policy({"default": account, "accounts": {account: _home(reported[name][account])}},
                                      seen[name]["managed"], windows=False) for name, _client in linux}
     lines = ["%-13s: %s" % (name, "%s, home %s" % (account, reported[name][account]["home"])) for name, _client in linux]

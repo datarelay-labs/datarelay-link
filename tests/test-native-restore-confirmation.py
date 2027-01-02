@@ -8,6 +8,7 @@ from pathlib import Path
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import pty
 import shutil
@@ -42,13 +43,20 @@ def extract_function(source, name):
 class SourcedMenu(unittest.TestCase):
     """The menu itself, with a recorded dispatcher instead of the commands."""
 
-    def menu(self, script, *answers, files=()):
+    def menu(self, script, *answers, files=(), enrollments=None):
         with tempfile.TemporaryDirectory(prefix="drlink-menu-") as tmp:
             backups = Path(tmp) / "var/lib/drlink/backups"
             backups.mkdir(parents=True)
             for name in files:
                 (backups / name).write_bytes(b"x")
-            env = dict(os.environ, FRP_CTL_SOURCED="1", FRP_CTL_TEST_ROOT=tmp, TMPDIR=tmp, FRP_CTL_CMD_NAME="drlink",
+            if enrollments is not None:
+                store = Path(tmp) / "var/lib/drlink/enrollments"
+                store.mkdir()
+                (Path(tmp) / "etc/drlink").mkdir(parents=True)
+                (Path(tmp) / "etc/drlink/config.json").write_text(json.dumps({"role": "server", "enrollments_dir": "/var/lib/drlink/enrollments"}))
+                for number, (key, record) in enumerate(enrollments.items()):
+                    (store / (key + ".json")).write_text(json.dumps({"id": key, "expires_at": 4102444800, "created_at": "2026-12-0%dT00:00:00Z" % (number + 1), **record}))
+            env = dict(os.environ, FRP_CTL_BIN_DIR=str(ROOT / "tools"), FRP_DEPLOY_TEST_ROOT=tmp, FRP_CTL_SOURCED="1", FRP_CTL_TEST_ROOT=tmp, TMPDIR=tmp, FRP_CTL_CMD_NAME="drlink",
                        FRP_CTL_TEST_INPUT="".join(a + "\n" for a in answers))
             done = subprocess.run(["bash", "-c", ". '%s/tools/frpctl'\n"
                                    "frpctl_dispatch() { printf 'RUN'; printf ' <%%s>' \"$@\"; echo; }\n%s" % (ROOT, script)],
@@ -72,16 +80,47 @@ class SourcedMenu(unittest.TestCase):
                 self.assertIn("No changes were applied", done.stdout)
                 self.assertNotIn("ERROR", done.stderr)
 
+    ENROLLMENTS = {"00000000000000a1": {"label": "waits"}, "00000000000000a2": {"label": "bound-host", "bound_machine_id": "m"},
+                   "00000000000000b1": {"label": "late", "expires_at": 1000}, "00000000000000b2": {"label": "done", "used_at": "2026-12-01T00:00:00Z"},
+                   "00000000000000b3": {"label": "gone", "revoked_at": "2026-12-01T00:00:00Z"}}
+
     def test_an_enrollment_question_can_be_cancelled(self):
         for workflow in ("revoke_enrollment", "delete_enrollment"):
             for answer in ("0", ""):
                 with self.subTest(workflow=workflow, answer=answer):
-                    done, _ = self.menu("frpctl_nav_workflow " + workflow, answer)
+                    done, _ = self.menu("frpctl_nav_workflow " + workflow, answer, enrollments=self.ENROLLMENTS)
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertIn("Cancelled", done.stdout)
+                    self.assertNotIn("RUN", done.stdout)
                     self.assertNotIn("ERROR", done.stderr)
-            done, _ = self.menu("frpctl_nav_workflow " + workflow, "abc123")
-            self.assertIn("RUN <unset> <enrollment> <abc123>", done.stdout)
+
+    def test_an_enrollment_action_offers_only_what_it_is_about(self):
+        """Revoke and Delete asked for any ID, and the same command then did whichever of the two its state called for."""
+        for workflow, mine, others in (("revoke_enrollment", ("a1", "a2"), ("b1", "b2", "b3")), ("delete_enrollment", ("b1", "b2", "b3"), ("a1", "a2"))):
+            full = lambda short: "00000000000000" + short
+            for answer, chosen in (("1", mine[0]), (full(mine[-1]), mine[-1]), (full(mine[-1]).upper(), mine[-1])):
+                with self.subTest(workflow=workflow, answer=answer):
+                    done, _ = self.menu("frpctl_nav_workflow " + workflow, answer, enrollments=self.ENROLLMENTS)
+                    self.assertEqual(done.stdout.strip(), "RUN <unset> <enrollment> <%s>" % full(chosen), done.stderr)
+                    for short in mine:
+                        self.assertIn(full(short), done.stderr)
+                    for short in others:
+                        self.assertNotIn(full(short), done.stderr)
+            done, _ = self.menu("frpctl_nav_workflow " + workflow, full(others[0]), "77", "0", enrollments=self.ENROLLMENTS)
+            self.assertEqual(done.stderr.count("is not in this list"), 2, done.stderr)
+            self.assertNotIn("RUN", done.stdout)
+            done, _ = self.menu("frpctl_nav_workflow " + workflow, enrollments={})
+            self.assertEqual((done.returncode, "RUN" in done.stdout), (0, False), done.stderr)
+            self.assertIn("There is no %s enrollment" % ("active" if workflow.startswith("revoke") else "finished"), done.stdout + done.stderr)
+
+    def test_an_enrollment_that_changed_meanwhile_is_left_alone(self):
+        """Chosen as active and expired before the answer: the menu said Revoke, and the record would have been deleted."""
+        unset = 'frpctl_invoke() { echo "INVOKED $*"; }\n_FRPCTL_ENROLLMENT_KIND=%s FRP_ENROLLMENT_STATE=%s _FRPCTL_APPROVED=1 frpctl_unset_enrollment 00000000000000a1'
+        for kind, state, acts in (("active", "expired", False), ("terminal", "pending", False), ("active", "pending", True), ("terminal", "expired", True), ("", "expired", True)):
+            with self.subTest(kind=kind, state=state):
+                done, _ = self.menu(unset % (kind, state))
+                self.assertEqual("INVOKED" in done.stdout, acts, done.stdout + done.stderr)
+                self.assertEqual("No changes were applied" in done.stdout + done.stderr, not acts)
 
     def test_an_empty_name_is_not_the_command_without_a_name(self):
         script = ("frpctl_require_server() { return 0; }\nfrpctl_invoke() { echo LISTED; }\n"

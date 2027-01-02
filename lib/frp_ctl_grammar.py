@@ -3424,7 +3424,7 @@ def _dynamic_tail_choices(cmd, field, inventory):
 
 def _complete_access_test(probe, cmd, inventory, trailing, prefix):
     path = list(cmd["path"])
-    fields = ["source", "destination", "permission"] if path[-1] == "ai-access" else ["source", "destination", "service"]
+    fields = ["source", "destination", "permission", "path"] if path[-1] == "ai-access" else ["source", "destination", "service"]
     tail = probe[len(path):]
     if not tail:
         return _filter(fields, prefix)

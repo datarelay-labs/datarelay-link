@@ -294,8 +294,8 @@ switch -Regex ($cmdLower) {
             'diagnostics' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'doctor' }
             'execution' {
                 Assert-FrpNoTrailingAfterId
-                $script:ExecutionAction = if ($Id) { ([string]$Id).ToLowerInvariant() } else { 'status' }
-                if ($script:ExecutionAction -notin @('status', 'configure', 'withdraw')) {
+                $script:ExecutionAction = if ($Id) { ([string]$Id).ToLowerInvariant() } else { 'overview' }
+                if ($script:ExecutionAction -notin @('overview', 'status', 'configure', 'withdraw') -or $Id -ieq 'overview') {
                     Write-Host 'Usage: system execution [status|configure|withdraw]'; exit 2
                 }
                 $Id = $null
@@ -1938,7 +1938,7 @@ switch ($Command) {
         switch ($script:ExecutionAction) {
             'configure' { exit (Set-FrpAiExecution) }
             'withdraw' { exit (Clear-FrpAiExecution) }
-            default { Show-FrpAiExecution; exit 0 }
+            default { Show-FrpAiExecution -Overview:($script:ExecutionAction -eq 'overview'); exit 0 }
         }
     }
     'autostart' { exit (Invoke-FrpClientAutostart -Enable:$Enable -Disable:$Disable) }

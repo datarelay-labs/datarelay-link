@@ -87,6 +87,17 @@ try {
     Assert-FrpTrue (-not (Test-Path -LiteralPath $profilePath)) 'lifting it approves nothing by itself'
     Assert-FrpEqual 'applied' (Invoke-FrpExecutionPolicy -Policy (New-Decision 8 'b')).state 'the present decision applies again'
 
+    # configure lifts a stop and does nothing else; without one it only shows the state.
+    $before = [IO.File]::ReadAllText($profilePath)
+    function Test-FrpExecutionTreeAcl { $true }
+    function Test-FrpIsEnrolled { $true }
+    $shown = Set-FrpAiExecution 6>&1 | Out-String
+    Assert-FrpTrue ($shown -match 'nothing to lift\. No changes were applied\.') 'configure without a stop'
+    Assert-FrpEqual $before ([IO.File]::ReadAllText($profilePath)) 'and the approval stays'
+    $shown = Show-FrpAiExecution -Overview 6>&1 | Out-String
+    foreach ($command in @('drlink system execution withdraw', 'drlink system execution configure')) { Assert-FrpTrue ($shown.Contains($command)) "the short command names $command" }
+    Assert-FrpTrue (-not (Show-FrpAiExecution 6>&1 | Out-String).Contains('system execution withdraw')) 'the status only reports'
+
     # A stop whose second half failed counts all the same, and asking again completes it.
     $bytes = [IO.File]::ReadAllText($profilePath)
     Set-FrpExecutionBlock -Blocked $true

@@ -134,9 +134,9 @@
     "roles": "server",
     "category": "Onboarding",
     "summary": "Show one enrollment lifecycle record",
-    "detail": "Shows enrollment lifecycle and pending Agent key fingerprints without displaying credential secret material.",
+    "detail": "Shows enrollment lifecycle and pending Agent key fingerprints without displaying credential secret material. Find the ID with show enrollments.",
     "examples": [
-      "show enrollment enr_example"
+      "show enrollment 0011223344556677"
     ],
     "args": [
       {
@@ -1410,11 +1410,18 @@
     "roles": "server",
     "category": "Remote Access",
     "summary": "List Remote Access rules",
-    "detail": "List Remote Access rules",
+    "detail": "List Remote Access rules with the state of the policy. With a Rule name: its source, destination, service, state and expiry.",
     "examples": [
-      "show remote-access"
+      "show remote-access",
+      "show remote-access allow-partner"
     ],
-    "args": [],
+    "args": [
+      {
+        "name": "<RULE>",
+        "complete": "remote-access-rules",
+        "required": false
+      }
+    ],
     "tail": "any",
     "internal": null,
     "aliases": [],
@@ -1433,11 +1440,18 @@
     "roles": "server",
     "category": "Internet Access",
     "summary": "List Internet Access rules",
-    "detail": "List Internet Access rules",
+    "detail": "List Internet Access rules with the state of the policy. With a Rule name: its source, destination, service, state and expiry.",
     "examples": [
-      "show internet-access"
+      "show internet-access",
+      "show internet-access github-https"
     ],
-    "args": [],
+    "args": [
+      {
+        "name": "<RULE>",
+        "complete": "internet-access-rules",
+        "required": false
+      }
+    ],
     "tail": "any",
     "internal": null,
     "aliases": [],
@@ -1723,7 +1737,7 @@
     "examples": [
       "set ai-access",
       "set ai-access <RULE>",
-      "set ai-access allow-ops source automation-ai destination production-servers permission operations enabled",
+      "set ai-access allow-ops source automation-ai destination ubuntu-prod permission operations execution host-default paths '/**' enabled",
       "set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled",
       "set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only paths '/var/lib/vendor/**' enabled expires 24h",
       "set ai-access enabled",
@@ -1978,7 +1992,7 @@
     "roles": "server",
     "category": "Remote Access",
     "summary": "Explain Remote Access authorization",
-    "detail": "Explain Remote Access authorization without changing configuration.\nSyntax: test remote-access source <SOURCE> destination <DESTINATION> service <SERVICE>\nSource selects an existing Network Object or Network Group name, not literal IP/CIDR values. Destination selects an existing Network Object or Network Group name, or a literal IP address. Managed Hosts are Network Objects.\nService selects an existing Service Object or Service Group name, not a protocol:port literal.\nDiscover selectors with show network-objects, show network-groups, show service-objects, and show service-groups.\nExample names must already exist. If inventories are empty, inspect help network-objects and help service-objects for prerequisites before testing.\nAuthorization does not create connectivity or guarantee a running Remote Service.",
+    "detail": "Explain Remote Access authorization without changing configuration.\nSyntax: test remote-access source <SOURCE> destination <DESTINATION> service <SERVICE>\nSource selects an existing Network Object or Network Group name, not literal IP/CIDR values. Destination selects an existing Network Object or Network Group name, or a literal IP address. Managed Hosts are Network Objects.\nService selects an existing Service Object or Service Group name, not a protocol:port literal.\nDiscover selectors with show network-objects, show network-groups, show service-objects, and show service-groups.\nExample names must already exist. If inventories are empty, inspect help network-objects and help service-objects for prerequisites before testing.\nAuthorization does not create connectivity or guarantee a running Remote Service.\nWithout values at a terminal it is guided: choose them from lists.",
     "examples": [
       "test remote-access source partner-office destination ubuntu-prod service ssh"
     ],
@@ -2001,7 +2015,7 @@
     "roles": "server",
     "category": "Internet Access",
     "summary": "Explain Internet Access authorization",
-    "detail": "Explain Internet Access authorization without changing configuration.\nSyntax: test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE>\nSource selects an existing Network Object or Network Group name, not literal IP/CIDR values. Destination selects an existing Network Object or Network Group name, or a literal IP address. Managed Hosts are Network Objects.\nService selects an existing Service Object or Service Group name, not a protocol:port literal.\nDiscover selectors with show network-objects, show network-groups, show service-objects, and show service-groups.\nExample names must already exist. If inventories are empty, inspect help network-objects and help service-objects for prerequisites before testing.\nInternet Access also accepts a literal destination hostname. Internet Access is WHITELIST-only; Managed Host destination is rejected, including through a Network Group. Transport supports TCP, HTTP and HTTPS CONNECT only; UDP Service Objects and Service Groups containing UDP are rejected.",
+    "detail": "Explain Internet Access authorization without changing configuration.\nSyntax: test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE>\nSource selects an existing Network Object or Network Group name, not literal IP/CIDR values. Destination selects an existing Network Object or Network Group name, or a literal IP address. Managed Hosts are Network Objects.\nService selects an existing Service Object or Service Group name, not a protocol:port literal.\nDiscover selectors with show network-objects, show network-groups, show service-objects, and show service-groups.\nExample names must already exist. If inventories are empty, inspect help network-objects and help service-objects for prerequisites before testing.\nInternet Access also accepts a literal destination hostname. Internet Access is WHITELIST-only; Managed Host destination is rejected, including through a Network Group. Transport supports TCP, HTTP and HTTPS CONNECT only; UDP Service Objects and Service Groups containing UDP are rejected.\nWithout values at a terminal it is guided: choose them from lists.",
     "examples": [
       "test internet-access source ubuntu-prod destination github service https"
     ],
@@ -2024,7 +2038,7 @@
     "roles": "server",
     "category": "AI Access",
     "summary": "Explain AI Access authorization",
-    "detail": "Explain AI Access authorization",
+    "detail": "Explain AI Access authorization\nWithout values at a terminal it is guided: choose them from lists.",
     "examples": [
       "test ai-access source automation-ai destination production-servers permission operations",
       "test ai-access source automation-ai destination ubuntu-prod permission read-only path /var/lib/vendor/app.log"

@@ -335,7 +335,7 @@ class PublicCommandInventory(unittest.TestCase):
                     else:
                         value = "fresh-selector"
                     tokens.append(value)
-        self.assertEqual(checked, 99)
+        self.assertEqual(checked, 101)
 
     def test_public_positional_selector_candidates_match_role_and_acceptance(self):
         sample = {
@@ -350,8 +350,12 @@ class PublicCommandInventory(unittest.TestCase):
             "service-groups": "sample-service-group",
             "permission-objects": "sample-permission-object",
             "permission-groups": "sample-permission-group",
+            "remote-access-rules": "sample-remote-rule",
+            "internet-access-rules": "sample-internet-rule",
         }
         inventory = {
+            catalog.C_REMOTE_RULE: [sample["remote-access-rules"]],
+            catalog.C_INTERNET_RULE: [sample["internet-access-rules"]],
             catalog.C_AI_RULE: [sample["ai-access-rules"]],
             catalog.C_AI_PRINCIPAL: [sample["ai-principals"]],
             catalog.C_OBJECT: [sample["objects"]],
@@ -767,6 +771,48 @@ class FrpctlMenuBehaviour(unittest.TestCase):
                     if kind in ("back", "help", "exit"):
                         continue
                     self.assertTrue(description.strip(), "%s: %s lacks menu guidance" % (key, label))
+
+    def test_the_policy_has_the_same_names_in_both_menus(self):
+        import drlink_server_setup as setup
+        rows = {target: label for _a, label, _d, kind, target in catalog.navigation_entries("server.remote") if kind == "command"}
+        states = dict(setup.REMOTE_STATES)
+        self.assertEqual({target: rows.get(target) for target in ("set remote-access enabled", "set remote-access disabled", "set remote-access enforcement bypass")},
+                         {"set remote-access enabled": states["enabled"], "set remote-access disabled": states["disabled"],
+                          "set remote-access enforcement bypass": states["bypassed"]})
+        self.assertNotIn("set remote-access enforcement enforce", rows, "the same as applying the rules, under another name")
+
+    def test_a_menu_that_also_edits_says_so(self):
+        edits = {"set network-object", "set network-group", "set service-object", "set service-group", "set permission-object", "set permission-group",
+                 "set remote-access", "set internet-access", "set ai-access"}
+        found = {}
+        for rows in catalog.NAVIGATION_TREE.values():
+            found.update({target: label for _a, label, _d, kind, target in rows if kind == "command" and target in edits})
+        self.assertEqual(set(found), edits)
+        for target, label in found.items():
+            self.assertRegex(label, r"^Create or edit ", target)
+
+    def test_the_agent_menu_names_each_action_on_ai_execution(self):
+        rows = {label: target for _a, label, _d, kind, target in catalog.navigation_entries("client.system.execution") if kind == "command"}
+        self.assertEqual(list(rows.values()), ["system execution status", "system execution withdraw", "system execution configure"])
+        self.assertIn("client.system.execution", [target for *_row, target in catalog.navigation_entries("client.system")])
+
+    def test_a_backup_is_validated_from_the_menu_and_before_it_is_restored(self):
+        rows = [(label, target) for _a, label, _d, _k, target in catalog.navigation_entries("server.system.backup")]
+        self.assertEqual([target for _label, target in rows], ["system backup", "validate_backup", "restore_backup", None])
+
+    def test_help_sends_a_server_operator_to_the_server_first(self):
+        text = catalog.domain_help("remote-services", "server")
+        self.assertLess(text.index("set managed-host <HOST>\n"), text.index("On an Agent Host"))
+        self.assertNotIn("Remote Services are owned by Agent Hosts", text)
+        connect = next(row for row in catalog.WORKFLOWS if row[0] == "Connect a Managed Host")
+        self.assertNotIn("are created on the Agent Host", connect[2])
+        text = catalog.domain_help("mcp-server", "server")
+        for command in ("system diagnostics mcp", "system certificate status"):
+            self.assertIn(command, text)
+        bundle = next(row for row in catalog.WORKFLOWS if row[0] == "ConfigurationBundle")
+        self.assertEqual([step.split(" drlink")[0] for step in bundle[1]],
+                         ["system export configuration", "test configuration", "system apply configuration"])
+        self.assertIn("system diff configuration", bundle[2])
 
     def test_navigation_commands_and_workflows_resolve_to_implementations(self):
         dispatcher = (ROOT / "tools" / "frpctl").read_text()

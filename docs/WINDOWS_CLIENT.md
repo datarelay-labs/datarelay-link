@@ -92,14 +92,14 @@ installation asks once more.
 
 Windows install/update protects the installed product root, bin, tools, lib and identified code/provenance files against untrusted write/replace, reparse-point and multiply-linked-file substitution. It preserves existing enrollment and local profile; OS ancestor ACLs are not changed. The local status distinguishes unsafe installed code ACL from absent/invalid execution opt-in. A verified upgrade repairs the product-owned tree, not a potentially compromised operating system. Verify the installed Agent version and Server-observed readiness after updating.
 
-The installed lifecycle worker does not automatically claim AI jobs merely because an AI Access Rule grants Run Commands & Manage Files. An administrator of the DRLink Server must separately approve the existing worker account, its folders and commands for this host: `sudo drlink set managed-host <HOST>`, AI execution accounts. No installation or upgrade creates or enables `state/ai-executor.json`; existing enrollment, policy and ports are unchanged. The worker writes the profile when it has verified the decision of the Server (this host, this enrollment, the latest decision). Its format is:
+The installed lifecycle worker does not automatically claim AI jobs merely because an AI Access Rule grants Full Access. An administrator of the DRLink Server must separately approve the existing worker account, its folders and commands for this host: `sudo drlink set managed-host <HOST>`, AI execution accounts. No installation or upgrade creates or enables `state/ai-executor.json`; existing enrollment, policy and ports are unchanged. The worker writes the profile when it has verified the decision of the Server (this host, this enrollment, the latest decision). Its format is:
 
 ```json
 {"enabled": true, "account_sid": "S-1-5-18", "allowed_roots": ["C:/ApprovedData"], "allow_command_exec": false, "policy_id": "<ID OF THE DECISION>"}
 ```
 
 `drlink system execution` shows this approval. `drlink system execution withdraw` stops AI execution on this host at
-once; the Server cannot lift that, and `drlink system execution configure` lifts it. All three need an elevated shell, and
+once; the Server cannot lift that, and `drlink system execution configure` lifts that stop and nothing else. All three need an elevated shell, and
 a change needs a person at the terminal. A profile that was made on the host by an earlier release goes on until the
 Server decides.
 
@@ -140,7 +140,7 @@ A Windows PC can forward LAN targets by setting `local_ip` to a reachable LAN ad
 
 ## Interactive CLI
 
-Run `drlink` without arguments in an administrator PowerShell or Command Prompt to open the Agent Host command prompt. Use `?` or `help commands` for discovery, Tab for command and local Remote Service completion, `menu` for guided navigation, and `exit` to return to the original shell. For example, enter `show remote-services` inside the prompt. The shell and menu invoke the same canonical CLI handlers as one-shot `drlink show remote-services`; confirmations and server-owned resource restrictions are unchanged. Guided Remote Service creation/edit is available in the interactive prompt. The initial completion inventory is local and does not perform network requests. This interactive UX requires native Windows console acceptance on the exact candidate.
+Run `drlink` without arguments in an administrator PowerShell or Command Prompt to open the Agent Host command prompt. Use `?` or `help commands` for discovery, Tab for command and local Remote Service completion, `menu` for guided navigation, and `exit` to return to the original shell. The menu has the same parts as on Linux: Remote Services; Agent with pause, resume, restart, autostart and synchronize; Configuration; and System with status, diagnostics, proxy, AI execution on this host, updates and support. `?` explains the entries, and 0 goes back. For example, enter `show remote-services` inside the prompt. The shell and menu invoke the same canonical CLI handlers as one-shot `drlink show remote-services`; confirmations and server-owned resource restrictions are unchanged. Guided Remote Service creation/edit is available in the interactive prompt. The initial completion inventory is local and does not perform network requests. This interactive UX requires native Windows console acceptance on the exact candidate.
 
 ## Lifecycle
 

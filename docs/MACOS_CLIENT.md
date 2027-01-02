@@ -89,7 +89,7 @@ sudo drlink unset managed-host <HOST>
 
 ## UEI execution support boundary (target)
 
-Use an approved existing macOS account, preserving real HOME, groups, filesystem rights and user development configuration. Reuse existing launchd and POSIX execution runtime; verify account replacement, supplementary groups, process containment, disconnect and restart on actual Apple Silicon macOS. Do not assume Linux cgroups or qualify from Linux fixtures. Until supported and configured, deny UEI AI execution while preserving existing connectivity.
+Use an approved existing macOS account, preserving real HOME, groups, filesystem rights and user development configuration. Reuse existing launchd and POSIX execution runtime; verify account replacement, supplementary groups, process containment, disconnect and restart on actual Apple Silicon macOS. Do not assume Linux cgroups or qualify from Linux fixtures. In this version macOS runs no AI commands or file operations: the end of an installation and `drlink system execution` say so, and the Server approves no account there. Until supported and configured, deny UEI AI execution while preserving existing connectivity.
 
 ## Web services by hostname
 

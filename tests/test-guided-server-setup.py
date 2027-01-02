@@ -488,6 +488,7 @@ class WhoMayConnect(Enrollment):
     def test_an_enrollment_asks_nothing_about_the_whole_server_and_says_that_nobody_gets_in(self):
         before = self.state()
         code, text = self.enroll("1")
+        self.assertIn("This is the name of the machine on this Server. Its OS hostname, and names in your .ssh/config, can be others.", text)
         self.assertEqual((code, self.state()), (0, before), text)
         self.assertNotIn("Who may connect to Remote Services?", text)
         self.assertIn("Who may connect  : nobody yet; there is no access rule", text)
@@ -618,18 +619,46 @@ class WhoMayConnect(Enrollment):
     def test_the_policy_of_the_whole_server_has_plain_names_and_a_way_back(self):
         def change(*answers):
             with mock.patch("drlink_v24_cli.policy_change_result", return_value=0), mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "y"}):
-                return self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["6", *answers, "4", "8"])[1]
-        text = change("1")
-        self.assertEqual(self.state()[1], "bypassed", text)
-        for label in ("Allow all connections (ignore Remote Access rules)", "Block all remote connections", "Add or change an access rule"):
-            self.assertIn(label, text)
-        self.assertIn("1) Apply access rules", text)
-        change("1")
-        self.assertEqual(self.state()[1], "enabled")
-        change("2")
-        self.assertEqual(self.state()[1], "disabled")
-        change("1")
-        self.assertEqual(self.state()[1], "enabled", "blocked leads back to the rules, not to everyone")
+                return self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["6", *answers, "5", "8"])[1]
+        choices = ("Apply access rules", "Block all remote connections", "Allow all connections (ignore access rules)")
+        # A number means the same in every state; the present one is marked, and choosing it changes nothing.
+        for number, state in (("3", "bypassed"), ("2", "disabled"), ("1", "enabled"), ("2", "disabled"), ("3", "bypassed"), ("1", "enabled")):
+            before = self.state()[1]
+            text = change(number)
+            self.assertEqual(self.state()[1], state, text)
+            for place, label in enumerate(choices, 1):
+                self.assertIn("\n%d) %s" % (place, label), text)
+            self.assertIn("\n4) Add or edit an access rule\n5) Done\n0) Back", text)
+            marked = [line for line in text.splitlines() if line.endswith("[current]")]
+            self.assertEqual([line[0] for line in marked], [str(("enabled", "disabled", "bypassed").index(s) + 1) for s in (before, state)], text)
+            self.assertRegex(text, r"Before +: .+\nNow +: .+")
+            revision = self.plane.current_revision()
+            text = change(number)
+            self.assertIn("No change", text)
+            self.assertEqual((self.state()[1], self.plane.current_revision()), (state, revision))
+
+    def test_a_service_with_a_rule_offers_that_rule_before_a_new_one(self):
+        """Every visit made another Rule, test01-ssh-2, test01-ssh-3, for the same service."""
+        self.host()
+        self.host("test02", "c" * 32)
+        ManagedHost.port_service(self, "ssh", 2222, "p1")
+        for name, value in (("my-pc", "198.51.100.7"), ("new-pc", "198.51.100.9")):
+            v24.set_network_object(self.plane, name, type="ip", value=value, oneshot=True)
+        names = [r["name"] for r in v24.list_network_objects(self.plane)]
+        pick = lambda name: str(names.index(name) + 1)
+        self.manage("3", "1", "1", "", pick("my-pc"), "", "1", "1", "2")
+        rules = lambda: [r["name"] for r in self.plane.conn.execute("SELECT name FROM policy_rules ORDER BY name")]
+        self.assertEqual(rules(), ["test01-ssh"])
+        # the service, its Rule, another source, the rest as it is, Apply
+        code, text = self.manage("3", "1", "1", "1", pick("new-pc"), "", "", "", "", "1", "y", "2")
+        self.assertEqual((code, rules()), (0, ["test01-ssh"]), text)
+        self.assertRegex(text, r"1\) Edit test01-ssh \u2014 from my-pc to test01, service ssh-app, enabled\n2\) Add a new rule")
+        self.assertEqual([self.evaluate(s) for s in ("198.51.100.7", "198.51.100.9")], ["DENY", "ALLOW"], text)
+        # a new one is still possible, and the Rule of another host is not offered here
+        code, text = self.manage("3", "1", "1", "2", "", pick("my-pc"), "", "1", "1", "2")
+        self.assertEqual(rules(), ["test01-ssh", "test01-ssh-2"], text)
+        row = {"client_id": "c" * 32, "target_mode": "self", "target_host": "127.0.0.1", "target_port": 2222, "destination_name": "test02"}
+        self.assertEqual(setup._rules_about(self.plane, row, "test02"), [])
 
 
 for _name in [n for n in vars(Enrollment) if n.startswith("test_")] + [n for n in vars(Guided) if n.startswith("test_")]:

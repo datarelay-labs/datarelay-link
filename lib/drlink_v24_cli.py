@@ -2611,6 +2611,12 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return None
     res = rest[0]
     extra = rest[1:]
+    if not extra and res in ("remote-access", "internet-access", "ai-access"):
+        from drlink_v24_wizard import run_policy_test_wizard, wizard_available
+
+        _require_server(plane, _policy_resource_label(res))
+        if wizard_available():
+            return run_policy_test_wizard(plane, res)
     if res == "remote-access":
         _require_server(plane, "Remote Access policy")
         kv = v24.parse_kv_tokens(extra, allowed={"source", "destination", "service"},

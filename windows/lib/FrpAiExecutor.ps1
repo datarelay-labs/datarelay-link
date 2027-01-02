@@ -375,6 +375,7 @@ function Invoke-FrpLockedExecutionPolicy {
 }
 
 function Show-FrpAiExecution {
+    param([switch]$Overview)
     $approved = Get-FrpAiExecutorProfile -ForStatus
     $receipt = Get-FrpLocalExecutionReceipt
     Write-Host 'AI execution on this Agent Host'
@@ -391,6 +392,11 @@ function Show-FrpAiExecution {
     Write-Host ''
     Write-Host 'It is approved on the DRLink Server: sudo drlink set managed-host'
     Write-Host 'This is the stored approval, not a live test. The Server also needs an AI Access Rule.'
+    if ($Overview) {
+        Write-Host ''
+        Write-Host 'Stop AI commands on this host now : drlink system execution withdraw'
+        Write-Host 'Lift that stop                    : drlink system execution configure'
+    }
 }
 
 function Set-FrpExecutionBlock {
@@ -413,6 +419,8 @@ function Set-FrpAiExecution {
     if (-not (Test-FrpIsEnrolled)) { Write-Host 'ERROR: this host is not enrolled. No changes were applied.'; return 1 }
     if (-not (Get-FrpLocalExecutionReceipt).blocked) {
         Show-FrpAiExecution
+        Write-Host ''
+        Write-Host 'AI commands are not blocked on this host, so there is nothing to lift. No changes were applied.'
         return 0
     }
     if ([Console]::IsInputRedirected) {

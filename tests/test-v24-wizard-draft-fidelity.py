@@ -168,7 +168,7 @@ class WizardDraftFidelity(unittest.TestCase):
                     self.plane.set_object_value("out", "example.org")
                 rc, text = self._wizard(name, ["ubuntu-prod", destination, "ssh", "y", answer, "Apply"], family)
                 self.assertEqual(rc, 0, text)
-                self.assertIn("How long is this Rule valid?", text)
+                self.assertIn("How long should this rule remain active?", text)
                 # The Review shows the end that Apply stores.
                 saved = self.plane._get_rule("remote" if family == "remote-access" else "internet", name)
                 self.assertEqual(rx.row_expires_at(saved) is not None, expires, text)
@@ -180,7 +180,7 @@ class WizardDraftFidelity(unittest.TestCase):
     def test_an_edit_shows_the_present_end_and_keeps_the_choice_through_the_review(self):
         import drlink_rule_expiry as rx
         self._rule("exp-edit")
-        rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "Another time", "90m", "Edit",
+        rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "Custom duration or expiration", "90m", "Edit",
                                              "ubuntu-prod", "lab", "ssh", "y", "", "Apply"])
         self.assertEqual(rc, 0, text)
         self.assertIn("Keep the present setting: permanent", text)
@@ -238,7 +238,7 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertIsNone(rx.row_expires_at(self._saved("exp-keep")), text)
 
     def test_invalid_expiry_stays_on_the_step_and_changes_nothing(self):
-        rc, text = self._wizard("exp-bad", ["ubuntu-prod", "lab", "ssh", "y", "Another time", "tomorrow", "cancel"])
+        rc, text = self._wizard("exp-bad", ["ubuntu-prod", "lab", "ssh", "y", "Custom duration or expiration", "tomorrow", "cancel"])
         self.assertEqual(rc, 0, text)
         self.assertIn("expires needs", text)
         self.assertIsNone(self._saved("exp-bad"))
@@ -313,6 +313,73 @@ class WizardDraftFidelity(unittest.TestCase):
             self.assertEqual(rc, 0, text)
             self.assertIn(said, text)
             self.assertIn("effective access is " + effect, text)
+
+    def _effect(self, name, answers, family="remote-access"):
+        rc, text = self._wizard(name, answers + ["3"], family)
+        self.assertEqual(rc, 0, text)
+        found = re.search(r"\nEffect[^\n]*:\n((?:  .+\n)+)", text)
+        self.assertIsNotNone(found, text)
+        return found.group(1)
+
+    def test_the_review_speaks_of_this_rule_and_not_of_all_access(self):
+        """It said "All other access remains DENIED" although other Rules allow it."""
+        answers = ["ubuntu-prod", "lab", "ssh", "y", "never"]
+        for mode, this, rest in (("whitelist", "allows", "denied"), ("blacklist", "blocks", "allowed")):
+            with self.subTest(mode=mode):
+                self.plane.conn.execute("UPDATE access_policies SET mode=? WHERE plane='remote'", (mode,))
+                self.plane.conn.commit()
+                effect = self._effect("effect-" + mode, answers[:4 if mode == "blacklist" else 5])
+                self.assertIn("This rule %s matching access." % this, effect)
+                self.assertIn("Other active rules still apply.", effect)
+                self.assertIn("Access that matches no active rule is %s by default." % rest, effect)
+                self.assertNotIn("All other access", effect)
+
+    def test_the_review_says_when_this_rule_has_no_effect(self):
+        effect = self._effect("effect-off", ["ubuntu-prod", "lab", "ssh", "n", "never"])
+        self.assertIn("This rule is disabled, so it has no effect now.", effect)
+        self._rule("effect-over", expires="1h")
+        self.plane.conn.execute("UPDATE policy_rules SET expires_at='2026-01-01T00:00:00Z' WHERE name='effect-over'")
+        self.plane.conn.commit()
+        effect = self._effect("effect-over", ["ubuntu-prod", "lab", "ssh", "y", ""])
+        self.assertIn("This rule has expired, so it has no effect now.", effect)
+        for text in (effect, self._effect("effect-over", ["ubuntu-prod", "lab", "ssh", "y", "24h"])):
+            self.assertIn("Other active rules still apply.", text)
+        self.assertNotIn("has expired", text, "a new end makes it count again")
+
+    def test_a_stopped_internet_access_is_not_called_remote(self):
+        self.plane.set_object_type("out", "fqdn")
+        self.plane.set_object_value("out", "example.org")
+        answers = ["ubuntu-prod", "out", "ssh", "y", "never"]
+        self.assertIn("through this Server", self._wizard("net-on", answers + ["Apply"], "internet-access")[1])
+        v24.set_policy_enforcement(self.plane, "internet", "disabled", confirm=True)
+        effect = self._effect("net-off", answers, "internet-access")
+        self.assertIn("Internet Access is stopped", effect)
+        self.assertIn("effective access is DENY", effect)
+        self.assertNotIn("remote connections", effect)
+
+    def test_what_is_chosen_shows_what_it_stands_for(self):
+        """Only names were shown, and two visits had different Objects under the same number."""
+        self.plane.set_object_type("allow-all", "network")
+        self.plane.set_object_value("allow-all", "0.0.0.0/0")
+        self.plane.set_object_type("net10", "network")
+        self.plane.set_object_value("net10", "10.0.0.0/8")
+        self.plane.set_object_type("site", "fqdn")
+        self.plane.set_object_value("site", "example.org")
+        self.plane.upsert_client("e" * 32, label="test01", hostname="drlink-ubuntu22")
+        v24.set_network_group(self.plane, "labs", members=["lab", "ubuntu-prod"], oneshot=True)
+        v24.set_service_object(self.plane, "https", type="tcp", port=443, oneshot=True)
+        v24.set_service_group(self.plane, "admin", members=["ssh", "https"], oneshot=True)
+        rc, text = self._wizard("notes", ["allow-all", "test01", "ssh", "y", "never", "Apply"])
+        self.assertEqual(rc, 0, text)
+        for shown in ("lab \u2014 IP: 198.51.100.20", "allow-all \u2014 All IPv4 addresses (0.0.0.0/0)", "net10 \u2014 CIDR: 10.0.0.0/8",
+                      "site \u2014 FQDN: example.org (name only; its address is not looked up here)", "labs \u2014 Network Group, 2 members",
+                      "test01 \u2014 Managed Host; OS hostname: drlink-ubuntu22", "ssh \u2014 TCP/22", "admin \u2014 Service Group, 2 members: https, ssh"):
+            self.assertRegex(text, r"\n\d+\) %s\n" % re.escape(shown))
+        for line in ("Source      : allow-all \u2014 All IPv4 addresses (0.0.0.0/0)", "Destination : test01 \u2014 Managed Host; OS hostname: drlink-ubuntu22",
+                     "Service     : ssh \u2014 TCP/22"):
+            self.assertIn(line, text)
+        view = self.plane._rule_view(self._saved("notes"))
+        self.assertEqual((view["sources"], view["destinations"]), (["allow-all"], ["test01"]))
 
     def test_managed_endpoint_is_not_an_edit_or_delete_candidate(self):
         self.plane.upsert_client("d" * 32, label="managed-lab", hostname="managed-lab")

@@ -1230,9 +1230,10 @@ Destination : ubuntu-prod
 Service     : ssh
 Enabled     : YES
 
-Effect:
-  Matching access will be BLOCKED.
-  All other access remains ALLOWED.
+Effect (Remote Access: who may connect to Remote Services):
+  This rule blocks matching access.
+  Other active rules still apply.
+  Access that matches no active rule is allowed by default.
 
 1) Apply
 2) Edit
@@ -1242,9 +1243,10 @@ Effect:
 In WHITELIST mode:
 
 ```text
-Effect:
-  Matching access will be ALLOWED.
-  All other access remains DENIED.
+Effect (Remote Access: who may connect to Remote Services):
+  This rule allows matching access.
+  Other active rules still apply.
+  Access that matches no active rule is denied by default.
 ```
 
 ---
@@ -2962,33 +2964,32 @@ Data Relay Link — DRLink Server
 │
 ├── 2. Network Objects
 │   ├── Network Objects
-│   ├── Create Network Object
+│   ├── Create or edit Network Object
 │   ├── Delete Network Object
 │   ├── Network Groups
-│   ├── Create Network Group
+│   ├── Create or edit Network Group
 │   └── Delete Network Group
 │
 ├── 3. Service Objects
 │   ├── Service Objects
-│   ├── Create Service Object
+│   ├── Create or edit Service Object
 │   ├── Delete Service Object
 │   ├── Service Groups
-│   ├── Create Service Group
+│   ├── Create or edit Service Group
 │   └── Delete Service Group
 │
 ├── 4. Remote Access
 │   ├── Rules
-│   ├── Create Remote Access rule
+│   ├── Create or edit Remote Access rule
 │   ├── Delete Remote Access rule
-│   ├── Start Remote Access
-│   ├── Stop Remote Access (DENY ALL)
-│   ├── Bypass Rules (ALLOW ALL)
-│   ├── Enforce Rules
+│   ├── Apply access rules
+│   ├── Block all remote connections
+│   ├── Allow all connections (ignore access rules)
 │   └── Test / Explain
 │
 ├── 5. Internet Access
 │   ├── Rules
-│   ├── Create Internet Access rule
+│   ├── Create or edit Internet Access rule
 │   ├── Delete Internet Access rule
 │   ├── Start Internet Access
 │   ├── Stop Internet Access (DENY ALL)
@@ -3004,10 +3005,10 @@ Data Relay Link — DRLink Server
 │   ├── Delete Access Rule
 │   ├── Permission Objects / Groups
 │   │   ├── Permission Objects
-│   │   ├── Create Permission Object
+│   │   ├── Create or edit Permission Object
 │   │   ├── Delete Permission Object
 │   │   ├── Permission Groups
-│   │   ├── Create Permission Group
+│   │   ├── Create or edit Permission Group
 │   │   └── Delete Permission Group
 │   ├── Start AI Access
 │   ├── Stop AI Access (DENY ALL)
@@ -3020,6 +3021,7 @@ Data Relay Link — DRLink Server
 │   ├── Server Settings
 │   ├── Backup & Restore
 │   │   ├── Create backup
+│   │   ├── Validate backup
 │   │   └── Restore backup
 │   ├── Updates
 │   │   ├── Update Data Relay Link
@@ -3085,6 +3087,9 @@ Data Relay Link — Agent Host
 │   ├── Set proxy
 │   ├── Remove proxy
 │   ├── AI execution on this host
+│   │   ├── Show the state
+│   │   ├── Stop AI commands on this host
+│   │   └── Lift the stop of this host
 │   ├── Support Bundle
 │   ├── Version Information
 │   ├── Updates
@@ -4439,9 +4444,10 @@ Enabled     : Yes
 Review:
 
 ```text
-Effect:
-Matching access will be BLOCKED.
-All other access remains ALLOWED.
+Effect (Remote Access: who may connect to Remote Services):
+This rule blocks matching access.
+Other active rules still apply.
+Access that matches no active rule is allowed by default.
 ```
 
 Test:

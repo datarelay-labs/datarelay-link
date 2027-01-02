@@ -1226,7 +1226,7 @@ grep -q 'Enrollment Code : NOT REQUIRED' "$WORKDIR/up170.out" || fail "no enroll
 # No systemd manager in this fixture: unit files may be installed, but the
 # relay must not be reported restarted. Manager-backed migration restart is
 # covered by tests/test-ai-agent-unit-lifecycle.sh.
-grep -q 'frpc restarted  : NO' "$WORKDIR/up170.out" || fail "no frpc restart"
+grep -q 'Relay service restarted : NO' "$WORKDIR/up170.out" || fail "no frpc restart"
 [[ "$(frp_file_sha256 "$UP/etc/frp/client-state.json")" == "$STATE_BEFORE" ]] || fail "state changed"
 [[ "$(frp_file_sha256 "$UP/etc/drlink/allocator-ca.crt")" == "$CA_BEFORE" ]] || fail "client CA changed"
 [[ "$(frp_file_sha256 "$UP/etc/frp/client-identity.key")" == "$KEY_BEFORE" ]] || fail "identity changed"

@@ -38,8 +38,12 @@ class MenuWording(unittest.TestCase):
         for menu, action, _plane, consequence, other in PLANES:
             with self.subTest(menu=menu):
                 _a, label, description, kind, target = self._entry(menu, action)
-                self.assertIn("Stop ", label)
-                self.assertIn("(%s)" % consequence, label)
+                if menu == "server.remote":      # the same plain name as in the numbered policy menu of the Server
+                    self.assertEqual(label, "Block all remote connections")
+                    self.assertIn("this means %s:" % consequence, description)
+                else:
+                    self.assertIn("Stop ", label)
+                    self.assertIn("(%s)" % consequence, label)
                 self.assertNotIn(other, label)
                 self.assertNotIn(other, description)
                 self.assertEqual(kind, "command")
@@ -59,7 +63,7 @@ class MenuWording(unittest.TestCase):
                 self.assertIn("one Rule only: set %s-access <RULE> disabled" % plane, description)
                 # That Rule-local form really is a public command spelling.
                 text = catalog.render_navigation_menu(menu)
-                self.assertIn("Access (DENY ALL)", text)
+                self.assertIn("Block all remote connections" if menu == "server.remote" else "Access (DENY ALL)", text)
 
     def test_enable_entry_says_rules_are_evaluated_again(self):
         for menu, enable in (("server.remote", "server_ra_enable"), ("server.internet", "server_ia_enable")):

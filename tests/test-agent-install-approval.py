@@ -133,11 +133,13 @@ class AnInstallationEndsWithoutAQuestion(unittest.TestCase):
 class TheCompletionScreen(unittest.TestCase):
     """What is installed, whether the Server answers, the addresses, and how to stop or remove the Agent. Nothing else."""
     CONNECTED = "Data Relay Link\nServer          : Connected\n"
-    END = ("\nRemote access and AI execution of this host are managed on the Server.\n\n"
+    RULES = "  Who may connect to an address is decided by Remote Access on the Server.\n"
+    END = ("\nRemote access and AI execution of this host are managed on the Server.\n"
+           "Next, on the Server: sudo drlink set managed-host\n\n"
            "Stop the Agent   : sudo drlink system pause     (start it again: sudo drlink system resume)\n"
            "Remove the Agent : sudo drlink system uninstall\n")
 
-    def shown(self, status, services=(), alias="", web=(), **env):
+    def shown(self, status, services=(), alias="", web=(), before=":", **env):
         with tempfile.TemporaryDirectory() as tmp:
             tool = Path(tmp, "drlink")
             tool.write_text('#!/bin/bash\n[ -t 0 ] && echo TERMINAL\ncase "$*" in\n"show status") cat "$0.status";;\nesac\n')
@@ -145,7 +147,7 @@ class TheCompletionScreen(unittest.TestCase):
             Path(tmp, "drlink.status").write_text(status)
             Path(tmp, "services").write_text(json.dumps(list(services)))
             Path(tmp, "meta").write_text(json.dumps({"web_services": list(web)}))
-            done = subprocess.run(["bash", "-c", '. ./install-client.sh; frp_client_path() { echo "$TOOL"; }\n'
+            done = subprocess.run(["bash", "-c", '. ./install-client.sh; frp_client_path() { echo "$TOOL"; }\n' + before + '\n'
                                    'sleep() { SECONDS=$((SECONDS + 10)); }\nprint_complete link.example "$1/services" "$2" "$1/meta"',
                                    "x", tmp, alias], cwd=ROOT, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                                   env={**{k: v for k, v in os.environ.items() if not k.startswith(("FRP_", "_DRLINK_"))},
@@ -159,9 +161,16 @@ class TheCompletionScreen(unittest.TestCase):
 
     def test_the_whole_screen(self):
         expected = ("\nData Relay Link Agent setup complete.\n\nAgent  : Installed\nServer : Connected\n\nRemote Services\n"
-                    "  ssh       ssh -p 6000 <username>@link.example\n  intranet  http://link.example:6001\n" + self.END)
+                    "  ssh       ssh -p 6000 <username>@link.example\n  intranet  http://link.example:6001\n" + self.RULES + self.END)
         for zero_touch in ("0", "1"):       # the same end for both kinds of enrollment
             self.assertEqual(self.shown(self.CONNECTED, self.SERVICES, FRP_ZERO_TOUCH=zero_touch), expected)
+
+    def test_a_mac_promises_no_ai_execution(self):
+        mac = "frp_is_darwin() { return 0; }"
+        shown = self.shown(self.CONNECTED, self.SERVICES, before=mac)
+        self.assertIn("\nRemote access to this host is managed on the Server. AI execution is not available on macOS in this version.\n"
+                      "Next, on the Server: sudo drlink set managed-host\n", shown)
+        self.assertNotIn("AI execution of this host are managed", shown)
 
     def test_a_host_without_services_and_names_of_its_own(self):
         self.assertIn("\nRemote Services\n  none\n" + self.END, self.shown(self.CONNECTED))

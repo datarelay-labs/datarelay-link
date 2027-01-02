@@ -4217,8 +4217,8 @@ PY
   frp_atomic_copy_file "$access" "$tmp_access" 0644
   rm -f "$tmp_access"
   echo "Applied local changes."
-  echo "Server contacted    : NO"
-  echo "frpc restarted      : NO"
+  echo "Server contacted        : NO"
+  echo "Relay service restarted : NO"
 }
 
 frp_merge_ports_into_state() {
@@ -7722,7 +7722,7 @@ PY
     return 1
   fi
   if [[ "$mgmt_origin_result" == "CHANGED" ]]; then
-    echo "Management origin        : converged to single-443 public port"
+    echo "Management origin        : uses the single-443 public port now"
   else
     echo "Management origin        : unchanged"
   fi
@@ -7778,20 +7778,30 @@ PY
   echo "Agent state     : preserved"
   echo "Management ID   : ${ident_after}"
   if [[ "${_frp_client_relay_restarted:-0}" == "1" ]]; then
-    echo "frpc restarted  : YES"
+    echo "Relay service restarted : YES"
   else
-    echo "frpc restarted  : NO"
+    echo "Relay service restarted : NO"
   fi
   if [[ "${_ai_agent_converged:-0}" == "1" ]]; then
-    echo "AI agent service : converged"
+    echo "AI agent service : configured"
   fi
   if [[ "${_lifecycle_converged:-0}" == "1" ]]; then
-    echo "Agent lifecycle service : converged"
+    echo "Agent lifecycle service : configured"
   fi
   echo "Enrollment Code : NOT REQUIRED"
   echo
-  echo "Remote access and AI execution of this host are managed on the Server."
+  frp_client_print_managed_on_server
   return 0
+}
+
+# Where to go on after an installation or an update.
+frp_client_print_managed_on_server() {
+  if frp_is_darwin; then
+    echo "Remote access to this host is managed on the Server. AI execution is not available on macOS in this version."
+  else
+    echo "Remote access and AI execution of this host are managed on the Server."
+  fi
+  echo "Next, on the Server: sudo drlink set managed-host"
 }
 
 frp_verify_client_update_artifact() {

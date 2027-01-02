@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import sqlite3
 import sys
 from dataclasses import dataclass, field
@@ -350,11 +351,13 @@ def _menu_selection_error(io: WizardIO, raw: str, lo: int, hi: int) -> None:
 
 
 def _ask_choice(io: WizardIO, title: str, options: list[str], *, allow_create: list[tuple[str, str]] = None, aliases: Optional[dict[str, str]] = None,
-                default: Optional[str] = None, zero: Optional[str] = None, present: Optional[dict[str, str]] = None) -> str:
+                default: Optional[str] = None, zero: Optional[str] = None, present: Optional[dict[str, str]] = None,
+                notes: Optional[dict[str, str]] = None, marks: Optional[dict[str, str]] = None) -> str:
     """Return selected option text, or '+create:<kind>' for inline create markers.
 
     ``default`` is the present value of what is edited; Enter keeps it. ``present`` is shown
-    beside an option (its value now) and is no part of the answer.
+    beside an option (its value now) and is no part of the answer; neither are ``notes``, what an option stands for,
+    and ``marks``, such as "current".
     """
     if default not in options:
         default = None
@@ -365,7 +368,8 @@ def _ask_choice(io: WizardIO, title: str, options: list[str], *, allow_create: l
         idx = 1
         mapping: dict[str, str] = {}
         for opt in options:
-            _emit(io, "%d) %s%s" % (idx, opt, "  [now: %s]" % present[opt] if present and present.get(opt) else ""))
+            _emit(io, "%d) %s%s" % (idx, _described(opt, (notes or {}).get(opt)), "  [now: %s]" % present[opt] if present and present.get(opt) else
+                                        "  [%s]" % marks[opt] if marks and marks.get(opt) else ""))
             mapping[str(idx)] = opt
             idx += 1
         for kind, label in allow_create or []:
@@ -1421,6 +1425,70 @@ def run_permission_group_wizard(plane: ControlPlane, name: str) -> int:
         return 0
 
 
+def _described(name: str, note: Optional[str]) -> str:
+    return "%s \u2014 %s" % (name, note) if note else name
+
+
+def os_hostname(client) -> str:
+    """"(OS hostname: x)" of a Managed Host: its name here is chosen at the enrollment and can be another one."""
+    reported = str(client["hostname"] or "").strip()
+    return "(OS hostname: %s)" % reported if reported else "(OS hostname not reported)"
+
+
+def _address_note(kind: str, value) -> str:
+    kind, value = str(kind or "").lower().replace("-", "_"), str(value or "").strip()
+    if kind == "fqdn":
+        return "FQDN: %s (name only; its address is not looked up here)" % value
+    if kind in ("network", "cidr"):
+        return {"0.0.0.0/0": "All IPv4 addresses (0.0.0.0/0)", "::/0": "All IPv6 addresses (::/0)"}.get(value, "CIDR: %s" % value)
+    return "IP: %s" % value
+
+
+def network_note(plane: ControlPlane, name: str, session: Optional[WizardSession] = None) -> str:
+    """What a Network Object or Group stands for, from what is stored or drafted. Nothing is looked up for it."""
+    for draft in session.inline if session else ():
+        if draft.kind in ("network-object", "network-group") and draft.name.casefold() == str(name).casefold():
+            return _members_note("Network Group", draft.fields.get("members", ())) if draft.kind == "network-group" else (
+                _address_note(draft.fields.get("type"), draft.fields.get("value")))
+    obj = plane.get_object(name)
+    if obj is not None and obj["type"] == "managed_endpoint":
+        client = plane.conn.execute("SELECT c.hostname FROM managed_endpoints e JOIN clients c ON c.id=e.client_id "
+                                    "WHERE e.object_id=?", (obj["id"],)).fetchone()
+        return "Managed Host" + ("; " + os_hostname(client)[1:-1] if client else "")
+    if obj is not None:
+        values = plane._object_values(obj["id"])
+        return _address_note(obj["type"], values[0]) + (" and %d more" % (len(values) - 1) if len(values) > 1 else "") if values else "no value"
+    group = plane.conn.execute("SELECT id FROM object_groups WHERE name=? COLLATE NOCASE", (name,)).fetchone()
+    return _members_note("Network Group", plane._expand_group_members(group["id"], set())) if group else ""
+
+
+def _members_note(kind: str, members, names=()) -> str:
+    return "%s, %d member%s%s" % (kind, len(members), "" if len(members) == 1 else "s", ": " + ", ".join(names) if names else "")
+
+
+def service_note(plane: ControlPlane, name: str, session: Optional[WizardSession] = None) -> str:
+    """Protocol and port of a Service Object, or the members of a Service Group."""
+    for draft in session.inline if session else ():
+        if draft.kind in ("service-object", "service-group") and draft.name.casefold() == str(name).casefold():
+            members = draft.fields.get("members", ())
+            return _members_note("Service Group", members, members[:5]) if draft.kind == "service-group" else (
+                _port_note(draft.fields.get("type"), draft.fields.get("port")))
+    row = v24.get_service_object(plane, name)
+    if row is not None:
+        return _port_note(row["type"], row["port"])
+    group = plane.conn.execute("SELECT id FROM service_groups WHERE name=? COLLATE NOCASE", (name,)).fetchone()
+    if group is None:
+        return ""
+    members = [r["name"] for r in plane.conn.execute(
+        "SELECT s.name FROM service_group_members m JOIN service_objects s ON s.id=m.service_object_id "
+        "WHERE m.group_id=? ORDER BY s.name COLLATE NOCASE", (group["id"],))]
+    return _members_note("Service Group", members, members[:5])
+
+
+def _port_note(kind, port) -> str:
+    return "%s/%s" % ({"fixed-tcp": "Fixed TCP"}.get(str(kind or "").lower(), str(kind or "tcp").upper()), port)
+
+
 def _select_network_selector(
     io: WizardIO, plane: ControlPlane, session: WizardSession, title: str, *, internet_dest: bool = False,
     default: Optional[str] = None,
@@ -1442,6 +1510,7 @@ def _select_network_selector(
                 ("network-group", "+ Create Network Group"),
             ],
             default=default,
+            notes={name: network_note(plane, name, session) for name in options},
         )
         if choice == "+create:network-object":
             return _inline_network_object(io, session, plane)
@@ -1512,6 +1581,7 @@ def _select_service(io: WizardIO, plane: ControlPlane, session: WizardSession, d
             ("service-group", "+ Create Service Group"),
         ],
         default=default,
+        notes={name: service_note(plane, name, session) for name in options},
     )
     if choice == "+create:service-object":
         return _inline_service_object(io, session, types=SUPPORTED_ACCESS_SERVICE_TYPES, plane=plane)
@@ -1528,6 +1598,9 @@ def _row_expires(row):
         return None
 
 
+EXPIRY_NOTE = "Expiry stops NEW access only; sessions and jobs already admitted are not ended."
+
+
 def _expiry_review_lines(expires_at, mode, command, *, now=None) -> list[str]:
     """Read-only Expires line plus the admission-only note; never adds a prompt.
 
@@ -1540,7 +1613,7 @@ def _expiry_review_lines(expires_at, mode, command, *, now=None) -> list[str]:
 
     return [
         "Expires     : %s" % rx.format_expiry(expires_at, now=now),
-        "  Expiry stops NEW access only; sessions and jobs already admitted are not ended.",
+        "  " + EXPIRY_NOTE,
         "  Change it: %s expires 24h | <RFC3339 time with offset> | never" % command,
     ]
 
@@ -1582,7 +1655,7 @@ def _ask_expires(io: WizardIO, *, previous: str = "", stored: Optional[str] = No
     import drlink_rule_expiry as rx
 
     options = dict(EXPIRY_CHOICES)
-    other = "Another time"
+    other = "Custom duration or expiration"
     default = None
     if existing:
         keep = "Keep the present setting: %s" % (rx.format_expiry(stored) if stored else "permanent")
@@ -1593,7 +1666,7 @@ def _ask_expires(io: WizardIO, *, previous: str = "", stored: Optional[str] = No
         if default is None:
             default = "%s (chosen before)" % previous
             options[default] = previous
-    choice = _ask_choice(io, "How long is this Rule valid?", list(options) + [other], default=default, aliases={
+    choice = _ask_choice(io, "How long should this rule remain active?", list(options) + [other], default=default, aliases={
         **{value: label for label, value in options.items() if value}, "permanent": EXPIRY_CHOICES[0][0]})
     if choice != other:
         return options[choice]
@@ -1605,7 +1678,8 @@ def _ask_expires(io: WizardIO, *, previous: str = "", stored: Optional[str] = No
             return str(exc)
         return None
 
-    return _ask_text(io, "Valid for or until (such as 90m, 3d, or 2027-01-31T18:00:00+09:00)", validate=validate,
+    _emit(io, "Enter a duration (e.g. 90m, 3d) or an expiration date and time with a timezone offset.")
+    return _ask_text(io, "Duration or expiration (e.g. 3d, or 2027-01-31T18:00:00+09:00)", validate=validate,
                      help_text="The end stops NEW access only; admitted sessions and jobs are not ended.")
 
 
@@ -1616,6 +1690,34 @@ def _expiry_after_choice(stored, choice: str):
     import drlink_rule_expiry as rx
 
     return rx.parse_expires(choice)
+
+
+def _rule_effect_lines(plane_key: str, mode, enforcement, enabled: bool, ends) -> list[str]:
+    """What this one Rule does, apart from what the policy and the other Rules do. Nothing is decided here."""
+    import drlink_rule_expiry as rx
+
+    remote = plane_key == "remote"
+    state, blacklist = str(enforcement or "enabled").strip().lower(), str(mode or "").lower() == "blacklist"
+    act = "blocks" if blacklist else "allows"
+    if not enabled:
+        lines = ["This rule is disabled, so it has no effect now."]
+    elif ends and rx.is_expired(ends):
+        lines = ["This rule has expired, so it has no effect now."]
+    elif state != "enabled":
+        lines = ["This rule %s matching access only while access rules are applied. They are not applied now." % act]
+    else:
+        lines = ["This rule %s matching access." % act]
+    if state in ("disabled", "bypassed"):
+        now = ("All connections are allowed and the access rules are ignored" if state == "bypassed" else
+               "All remote connections are blocked" if remote else
+               "Internet Access is stopped and all outbound access through this Server is blocked")
+        lines.append("%s; effective access is %s regardless of this Rule." % (
+            now, v24.effective_policy_result(mode, state, enabled, plane=plane_key)))
+    else:
+        lines += ["Other active rules still apply.",
+                  "Access that matches no active rule is %s by default." % ("allowed" if blacklist else "denied")]
+    return ["Effect (%s):" % ("Remote Access: who may connect to Remote Services" if remote else
+                              "Internet Access: what may go out through this Server")] + ["  " + line for line in lines]
 
 
 def _access_rule_before(plane: ControlPlane, rule, mode) -> dict:
@@ -1697,33 +1799,18 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
                                             else rx.format_expiry(ends))
             reviewed_definitions = v24.review_definitions(plane, [
                 ("network", source), ("network", destination), ("service", service)])
-            enforcement = pol.get("enforcement", True)
-            if str(enforcement).strip().lower() in ("disabled", "bypassed"):
-                effect = "%s; effective access is %s regardless of this Rule." % (
-                    "All remote connections are blocked" if enforcement == "disabled" else
-                    "All connections are allowed and the access rules are ignored",
-                    v24.effective_policy_result(mode, enforcement, enabled, plane=plane_key))
-            elif not enabled:
-                effect = "This Rule is disabled; it has no effect. Current policy applies."
-            else:
-                effect = (
-                    "Matching access will be BLOCKED.\n  All other access remains ALLOWED."
-                    if (mode or "").lower() == "blacklist"
-                    else "Matching access will be ALLOWED.\n  All other access remains DENIED."
-                )
             action = _review_menu(
                 io,
                 session,
                 [
                     "Name        : %s" % name,
-                    "Source      : %s" % source,
-                    "Destination : %s" % destination,
-                    "Service     : %s" % service,
+                    "Source      : %s" % _described(source, network_note(plane, source, session)),
+                    "Destination : %s" % _described(destination, network_note(plane, destination, session)),
+                    "Service     : %s" % _described(service, service_note(plane, service, session)),
                     "Enabled     : %s" % ("YES" if enabled else "NO"),
                     "",
-                    "Effect:",
-                    "  %s" % effect,
                 ]
+                + _rule_effect_lines(plane_key, mode, pol.get("enforcement"), enabled, ends if _expiry_applies(mode) else None)
                 + _expiry_review_lines(
                     ends, mode,
                     "set %s-access %s" % (plane_key, name),
@@ -2075,7 +2162,10 @@ def _local_execution_review(plane,io,action):
 
 
 def _agent_execution(plane,io,action,current,old,refused):
-    """``system execution`` on a Managed Host: what the Server approved for it, and the stop that only this host can set."""
+    """``system execution`` on a Managed Host: what the Server approved for it, and the stop that only this host can set.
+
+    ``withdraw`` sets that stop and ``configure`` lifts it; neither ever does the other, and without an action nothing is asked.
+    """
     from drlink_v24_runtime import local_execution_receipt,set_execution_block
     receipt=local_execution_receipt(plane.root)
     _emit(io,"AI execution on this host \u2014 "+v24.role_label("agent"))
@@ -2091,8 +2181,13 @@ def _agent_execution(plane,io,action,current,old,refused):
         _emit(io,"The record of the Server's decisions on this host cannot be read, so AI commands are refused until it is replaced.")
     elif old and not receipt["serial"]:
         _emit(io,"This approval was made on this host before the Server managed it. It goes on until the Server decides.")
-    if action=="status":
+    if action in ("status","overview"):
         _emit(io,"Stored approval only; live OS execution: NOT TESTED")
+        if action=="status":
+            return 0
+        _emit(io,"")
+        _emit(io,"Stop AI commands on this host now : sudo drlink system execution withdraw")
+        _emit(io,"Lift that stop                    : sudo drlink system execution configure")
         return 0
     if receipt["blocked"]:
         if action=="withdraw":
@@ -2106,8 +2201,10 @@ def _agent_execution(plane,io,action,current,old,refused):
         set_execution_block(False,plane.root)
         _emit(io,"The block is lifted. The present decision of the Server applies within a minute.")
         return 0
-    if action!="withdraw" and not old:
-        _emit(io,"Nothing is approved for this host now. Approve an account on the Server: sudo drlink set managed-host")
+    if action!="withdraw":
+        _emit(io,"AI commands are not blocked on this host, so there is nothing to lift. No changes were applied.")
+        if not old:
+            _emit(io,"Nothing is approved for this host now. Approve an account on the Server: sudo drlink set managed-host")
         return 0
     if not _ask_yes_no(io,"Stop AI commands on this host now? Running ones end, and the Server cannot approve them again until you lift it",default=False):
         raise WizardCancelled()
@@ -2122,14 +2219,17 @@ def run_local_execution_setup(plane,action=None,io=None):
     if action not in (None,"status","configure","withdraw"):
         raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
     asked=action or "wizard"
-    if action is None and io is None and not wizard_available():
+    if action is None and v24.detect_cli_role(plane.root)=="agent":
+        asked="overview"      # the accounts are approved on the Server; a question here could only be about the stop
+    elif action is None and io is None and not wizard_available():
         asked="status"
     # The status asks nothing: a script or a remote shell without a terminal may read it.
-    io=io or (_WIZARD_IO or TtyIO() if asked=="status" else _io())
+    reads=asked in ("status","overview")
+    io=io or (_WIZARD_IO or TtyIO() if reads else _io())
     if sys.platform=="darwin":
         _emit(io,"AI commands do not run on macOS hosts in this version, so there is no account to approve. Its other services are not concerned.")
         return 0
-    if asked!="status" and (plane.root not in (None,"","/") or os.geteuid()!=0
+    if not reads and (plane.root not in (None,"","/") or os.geteuid()!=0
             or not is_terminal(io) or not sys.stdin.isatty()):
         raise ControlPlaneError("Local execution changes require an interactive administrator on the installed host. No changes were applied.")
     try:
@@ -3021,6 +3121,85 @@ def _stored_names(plane, resource: str) -> list:
         sql = ("SELECT name FROM agent_remote_services WHERE delete_pending = 0 UNION "
                "SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication'")
     return [str(row[0]) for row in plane.conn.execute(sql + " ORDER BY name COLLATE NOCASE") if row[0] != "__oauth_unbound__"]
+
+
+# -- Test / Explain ------------------------------------------------------------------------
+class _EmptyCancels(WizardIO):
+    """Nothing typed stops a test on every step, and so does 0."""
+
+    def __init__(self, io: WizardIO):
+        self.io = io
+
+    def write(self, text: str) -> None:
+        self.io.write(text)
+
+    def ask(self, prompt: str = "") -> str:
+        answer = self.io.ask(prompt)
+        if not answer.strip():
+            raise WizardCancelled()
+        return answer
+
+
+def _tested(io, title: str, notes: dict, create: str) -> str:
+    if not notes:
+        raise ControlPlaneError("There is no %s to test yet. Create one: sudo drlink set %s" % (title, create))
+    return _ask_choice(io, title, list(notes), notes=notes)
+
+
+def _explain_access(plane, io, family) -> list[str]:
+    names = [row["name"] for row in v24.list_network_objects(plane)]
+    names += [row["name"] for row in plane.conn.execute("SELECT name FROM object_groups ORDER BY name") if row["name"] not in names]
+    networks = {name: network_note(plane, name) for name in names}
+    # An Internet destination is never a Managed Host, neither alone nor in a group.
+    targets = networks if family == "remote-access" else {name: note for name, note in networks.items() if not _internet_destination_problem(
+        plane, WizardSession("test", "", "create"), name)}
+    services = {name: service_note(plane, name) for name in _supported_service_object_names(plane) + _supported_service_group_names(plane)}
+    return ["source", _tested(io, "Source", networks, "network-object"), "destination", _tested(io, "Destination", targets, "network-object"),
+            "service", _tested(io, "Service", services, "service-object")]
+
+
+def _one_path(value: str) -> Optional[str]:
+    if "*" in value or not re.match(r"(/|[A-Za-z]:[\\/])", value):
+        return "Enter the full path of one file or directory, such as /srv/data/report.txt or C:/Data/report.txt."
+    return None
+
+
+def _explain_ai(plane, io, _family) -> list[str]:
+    from drlink_ai_access_setup import _WORDS as words
+    from drlink_ai_readiness import managed_hosts
+    from drlink_v24_cli import credential_word
+
+    identity = _tested(io, "AI Identity", {row["name"]: credential_word(row) for row in plane.conn.execute(
+        "SELECT * FROM ai_principals WHERE name != '__oauth_unbound__' ORDER BY name COLLATE NOCASE")}, "ai-identity")
+    _emit(io, "A test is about one concrete target. For a Rule about a group, choose one host of that group.")
+    here = "This DRLink Server (%s)" % v24.SERVER_SELF_TARGET
+    notes = {here: "", **{name: network_note(plane, name) for name, _client in managed_hosts(plane)}}
+    target = _ask_choice(io, "Destination", list(notes), notes=notes, aliases={v24.SERVER_SELF_TARGET: here})
+    permissions = dict(words)
+    for table, kind in (("permission_objects", "Permission Object"), ("permission_groups", "Permission Group")):
+        for row in plane.conn.execute("SELECT name FROM %s ORDER BY name COLLATE NOCASE" % table).fetchall():
+            held = v24.expand_permissions(plane, row["name"])
+            permissions.setdefault(row["name"], "%s: %s" % (kind, ", ".join(p for p in v24.PERMISSIONS if p in held) or "empty"))
+    permission = _ask_choice(io, "Permission", list(permissions), notes=permissions)
+    asked = ["source", identity, "destination", v24.SERVER_SELF_TARGET if target == here else target, "permission", permission]
+    if v24.permission_includes_file_capability(plane, permission):
+        _emit(io, "File access is decided for a path.")
+        asked += ["path", _ask_text(io, "Path on %s" % ("this Server" if target == here else target), validate=_one_path)]
+    return asked
+
+
+def run_policy_test_wizard(plane, family: str, io: Optional[WizardIO] = None) -> int:
+    """``test <policy>`` without values at a terminal: they are chosen, and the one-line command answers."""
+    from drlink_v24_cli import handle_test
+
+    ask = _explain_ai if family == "ai-access" else _explain_access
+    try:
+        words = [family, *ask(plane, _EmptyCancels(io or _io()), family)]
+    except (WizardCancelled, KeyboardInterrupt, EOFError):
+        sys.stdout.write("Cancelled. Nothing was tested.\n")
+        return 0
+    sys.stdout.write("\nThe same in one line: drlink %s\n\n" % shlex.join(["test", *words]))
+    return handle_test(plane, words)
 
 
 def _name_step(plane, io: WizardIO, resource: str) -> str:

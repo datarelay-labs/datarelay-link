@@ -740,6 +740,12 @@ class WindowsHosts(Base):
             return str(exc)
         return None
 
+    def test_a_command_for_a_windows_host_has_no_sudo(self):
+        self.report(blocked=True)
+        shown = "\n".join(accounts.status_lines(self.plane, self.plane.conn.execute("SELECT * FROM clients WHERE id=?", (W,)).fetchone()))
+        self.assertIn("on the host: drlink system execution configure", shown)
+        self.assertNotIn("on the host: sudo", shown)
+
     def test_the_server_decides_for_windows_too(self):
         self.report()
         spec = {"administrative": False, "roots": ["c:\\Data\\"], "commands": True}
@@ -838,14 +844,7 @@ class Screens(Base):
         self.one.heartbeat()
         plane = SimpleNamespace(root=self.one.root)
 
-        def on_host(action):
-            with self.one.here(), mock.patch.object(v24, "detect_cli_role", lambda root: "agent"), \
-                    mock.patch.object(wizard, "is_terminal", lambda io: True):
-                shown = io.StringIO()
-                script = wizard.ScriptedIO(["y"])
-                script.out = SimpleNamespace(append=shown.write)
-                wizard._local_execution_review(plane, script, action)
-                return shown.getvalue()
+        on_host = lambda action: self.on_host(plane, action, "y")[0]
         shown = on_host("status")
         self.assertIn("approved on the DRLink Server: sudo drlink set managed-host", shown)
         self.assertIn("Default: alice", shown)
@@ -856,6 +855,115 @@ class Screens(Base):
         self.assertIsNone(self.one.profile())
         self.one.heartbeat()
         self.assertEqual(self.one.profile()["default"], "alice")
+
+    def on_host(self, plane, action, *answers):
+        """``system execution [action]`` at a terminal of this Agent. Returns what was shown and how many answers were asked for."""
+        with self.one.here(), mock.patch.object(v24, "detect_cli_role", lambda root: "agent"), \
+                mock.patch.object(wizard, "is_terminal", lambda io: True):
+            shown = io.StringIO()
+            script = wizard.ScriptedIO(list(answers))
+            script.out = SimpleNamespace(append=shown.write)
+            try:
+                wizard._local_execution_review(plane, script, action)
+            except wizard.WizardCancelled:
+                shown.write("CANCELLED")
+            return shown.getvalue(), script._idx
+
+    def test_configure_on_the_host_only_ever_lifts_its_own_stop(self):
+        """Without a stop it asked "Stop AI commands on this host now?", the opposite of what it is for."""
+        plane = SimpleNamespace(root=self.one.root)
+        for approved in (False, True):
+            if approved:
+                self.approve(self.one)
+                self.one.heartbeat()
+            before = self.one.state.read_text()
+            for action in ("configure", "configure", "overview"):
+                with self.subTest(approved=approved, action=action):
+                    shown, asked = self.on_host(plane, action)
+                    self.assertEqual(asked, 0, shown)
+                    self.assertNotIn("Stop AI commands on this host now?", shown)
+                    self.assertIn("Blocked on this host: no", shown)
+                    self.assertEqual(self.one.state.read_text(), before)
+            self.assertIn("nothing to lift", self.on_host(plane, "configure")[0])
+        shown = self.on_host(plane, "overview")[0]
+        for command in ("system execution withdraw", "system execution configure"):
+            self.assertIn("sudo drlink " + command, shown)
+
+    def test_a_stop_and_its_end_are_confirmed_and_repeating_them_changes_nothing(self):
+        plane = SimpleNamespace(root=self.one.root)
+        self.approve(self.one)
+        self.one.heartbeat()
+        shown, asked = self.on_host(plane, "withdraw", "n")
+        self.assertIn("CANCELLED", shown)
+        self.assertEqual(self.one.profile()["default"], "alice")
+        self.on_host(plane, "withdraw", "y")
+        self.assertTrue(self.one.receipt()["blocked"])
+        shown, asked = self.on_host(plane, "withdraw")
+        self.assertEqual((asked, "blocked on this host already" in shown), (0, True), shown)
+        shown, asked = self.on_host(plane, "overview")
+        self.assertEqual((asked, "Blocked on this host: YES" in shown), (0, True), shown)
+        self.assertIn("Stored approval only; live OS execution: NOT TESTED", shown)
+        shown, asked = self.on_host(plane, "configure", "n")
+        self.assertIn("CANCELLED", shown)
+        self.assertTrue(self.one.receipt()["blocked"])
+        self.on_host(plane, "configure", "y")
+        self.assertFalse(self.one.receipt()["blocked"])
+
+    def test_the_account_question_says_who_reported_the_accounts(self):
+        # ``last_seen`` is the clock of the AI executor and stands still on a host without an approval.
+        self.plane.conn.execute("UPDATE clients SET hostname='drlink-ubuntu22', last_seen='2026-01-01T00:00:00Z', agent_heartbeat_at=NULL WHERE id=?", (A,))
+        self.plane.conn.commit()
+        shown = self.run_wizard(["AI execution accounts", "Approve an account", "alice", "3", "Done", "Done"],
+                                lambda: setup.run_managed_host_wizard(self.plane, "one"))
+        self.assertIn("Accounts reported by the Agent of one (OS hostname: drlink-ubuntu22)\n", shown + "\n")
+        self.assertNotIn("last heartbeat", shown)
+        self.plane.conn.execute("UPDATE clients SET agent_heartbeat_at='2027-01-02T17:05:49Z' WHERE id=?", (A,))
+        self.plane.conn.commit()
+        shown = self.run_wizard(["AI execution accounts", "Approve an account", "alice", "3", "Done", "Done"],
+                                lambda: setup.run_managed_host_wizard(self.plane, "one"))
+        self.assertIn("Which OS account should AI commands run as on one?", shown)
+        self.assertRegex(shown, r"Accounts reported by the Agent of one \(OS hostname: drlink-ubuntu22\), last heartbeat 2027-01-02T17:05:49Z")
+        self.assertRegex(shown, r"1\) alice \u2014 home /")
+        self.assertIn("Managed Host: one (OS hostname: drlink-ubuntu22)", shown)
+
+    def test_the_example_of_the_help_is_carried_out(self):
+        """The steps of ``help workflows`` as they stand there. Without an account and a path the last one was refused."""
+        import shlex
+        import drlink_control_cli as cli
+        import frp_cli_catalog as catalog
+        steps = next(row[1] for row in catalog.WORKFLOWS if row[0] == "AI Access lifecycle")
+        self.assertEqual(steps[0], "set managed-host ubuntu-prod")
+        self.approve(self.one)                                                  # that step, AI execution accounts
+        self.plane.set_ai_principal("automation-bot", enabled=True)             # set ai-identity, signed in
+        self.plane.conn.execute("UPDATE ai_principals SET credential_status='active'")
+        self.plane.conn.commit()
+        self.one.heartbeat()
+        said = ""
+        for step in steps:
+            if step.startswith(("set managed-host", "set ai-identity")):
+                continue
+            with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "yes"}):
+                self.assertIn(cli.dispatch(shlex.split(step.replace("ubuntu-prod", "one")), root=self.server, plane=self.plane), (0, None), step)
+            said += out.getvalue()
+        self.assertRegex(said, r"Result *: *\n? *ALLOW")
+        self.plane._uei_job_authority(self.plane.get_principal("automation-bot")["id"], self.plane.get_object("one")["id"], A, "exec", {"command": "id"})
+
+    def test_full_access_is_the_former_profile_with_a_plain_name(self):
+        import drlink_ai_access_setup as access
+        offered = {label: (name, permissions) for label, name, permissions, _text in access.PROFILES}
+        self.assertEqual(offered["Full Access"], ("profile-full-management", frozenset(v24.PERMISSIONS)))
+        self.assertEqual(len(v24.PERMISSIONS), 7)
+        for typed in ("Full Access", "Run Commands & Manage Files", "run commands & manage files", "3"):
+            with self.subTest(typed=typed):
+                script = wizard.ScriptedIO([typed])
+                chosen = access._permission_step(self.plane, script)
+                self.assertEqual((chosen["name"], chosen["capabilities"]), ("profile-full-management", frozenset(v24.PERMISSIONS)))
+        shown = "".join(script.out)
+        for line in ("1) Read Only \u2014 view host information, processes and files",
+                     "2) Run Commands \u2014 read and run commands as the approved OS account",
+                     "3) Full Access \u2014 all available permissions, including file management",
+                     "4) Custom (Advanced) \u2014 choose individual permissions or an existing permission set"):
+            self.assertIn(line, shown)
 
 
 if __name__ == "__main__":

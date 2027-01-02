@@ -17,6 +17,8 @@ The current catalog has **1009 forms and 1654 role/platform cells**. The old lis
 
 **2026-12-29:** `set remote-access enforcement bypass` and `set remote-access enforcement enforce` add 14 forms and 18 cells: the catalog now has 1023 forms and 1672 cells for 137 command paths.
 
+**2027-01-03:** the help of `show remote-access` and `show internet-access` names the `<RULE>` that both commands always took. That adds 2 forms and 2 cells: 1025 forms and 1674 cells for the same 137 command paths.
+
 ## Added form IDs
 
 | ID | Type/form | Cells | Scenario | Cause |
