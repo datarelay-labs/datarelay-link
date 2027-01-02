@@ -198,6 +198,8 @@ try {
         $done = $false
         try {
             [System.IO.File]::Open((Get-FrpClientLockPath), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None).Dispose()
+            # It replaces the state file in that time.
+            Remove-Item -LiteralPath (Get-FrpStatePath) -Force
             $done = $true
         } catch { }
         # A worker that is refused is refused for the whole wait; the test does not sit through it.
@@ -207,6 +209,7 @@ try {
     Assert-FrpTrue (Enter-FrpClientLock) 'the installer holds the lock'
     try { $text = (@(& { Show-FrpSetupComplete } 6>&1) -join "`n") } finally { Exit-FrpClientLock }
     Assert-FrpHas $text "`nServer : Connected`n" 'a connected Host is shown as connected'
+    Assert-FrpHas $text "Remote Services`n  RDP  mstsc /v:" 'with the addresses of this enrollment'
     Assert-FrpTrue (Enter-FrpClientLock) 'the lock is free again'
     Exit-FrpClientLock
     Write-FrpTestPass 'LAST_SCREEN_LETS_THE_WORKER_FINISH'

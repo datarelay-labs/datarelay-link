@@ -780,9 +780,10 @@ function Show-FrpSetupComplete {
     #>
     param([switch]$SkipStart)
     $contact = 'Registered'
+    $state = Read-FrpClientState
     if (-not $SkipStart) {
         # The worker has just been started; its first contact takes a few seconds and needs the client
-        # lock of this installation, which has written everything by now.
+        # lock of this installation, which has written everything by now. The worker may write the state from here on.
         Close-FrpClientLockHandle
         $until = [DateTime]::UtcNow.AddSeconds(45)
         do {
@@ -792,7 +793,6 @@ function Show-FrpSetupComplete {
             Start-Sleep -Seconds 2
         } while ([DateTime]::UtcNow -lt $until)
     }
-    $state = Read-FrpClientState
     $server = [string]$state.frp_server
     $address = $server
     if ((Test-FrpObjectHasProperty -Object $state -Name 'public_hostname') -and [string]$state.public_hostname) {
