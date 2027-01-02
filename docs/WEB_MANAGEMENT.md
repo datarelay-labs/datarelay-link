@@ -347,22 +347,33 @@ boundary safe.
 
 ## 10. Operator identity and authorization
 
+The 2026-12-29 [Team Workspace and IPv6 expansion](V30_TEAM_IPV6_EXPANSION.md) is an
+accepted 3.0 design requirement, not a frontend-only filter or implementation claim.
+Every management request and returned resource, including policy previews, nested
+references, bulk Jobs, saved tests, audit and exports, is checked by Core against the
+authenticated actor's scoped capabilities. Personal/team ownership is immutable except
+through explicit reviewed transfer; authority is not inferred from a Host Group or
+the creator's username. Platform rules and Agent local execution approval still apply.
+
 Web operators are management identities, not Network Objects, Managed Hosts, or AI
 Identities.
 
-Initial roles:
+Initial role templates (existing Admin / Operator / Read Only map compatibly to scoped
+bindings):
 
 ```text
-Admin
-  full supported management, security policy, restore/certificate, operator administration
-
-Operator
-  enrollment, Managed Hosts, Remote Services, diagnostics, synchronization,
-  normal lifecycle and other explicitly delegated non-administrative operations
-
-Read Only
-  dashboard, inventory, audit, revisions, health, explain/test; no state mutation
+Platform Administrator   all Workspaces, platform security, recovery
+Team Administrator       own team membership, enrollment, Hosts/services and scoped rules
+Host Operator            authorized enrollment and Host/service operations
+Policy Manager           delegated scoped Remote/Internet/AI rule/object/group operations
+Viewer                   authorized scope read-only
 ```
+
+A Workspace owner can explicitly share use-only access without transferring ownership
+or granting rule edit; a separate bounded delegation is required for management.
+Each role is constrained by its immutable scope and platform safety ceilings.
+Ordinary operators use authenticated Core management APIs even through CLI, without
+Server root/sudo. Privileged local recovery remains separately controlled and audited.
 
 Role checks are enforced by the Core management operation, not only by hiding Web controls.
 
@@ -388,8 +399,10 @@ The first privileged bootstrap creates a recovery Admin with MFA disabled. MFA p
 then managed per user by Web Admins rather than being forced during bootstrap. Local
 recovery remains available for isolated operation and does not depend on an external IdP.
 
-SSO/OIDC/IdP integration is **not part of Data Relay Link 3.0**. Web administration and
-CLI/Core recovery must not depend on an external identity provider.
+Generic OIDC is an optional 3.0 sign-in adapter, configured/tested by Platform Admins.
+Map only explicitly allowed claims to local scoped roles, bind identities by issuer+subject,
+and preserve bounded sessions and local revocation. Local MFA and independent CLI/Core
+recovery must not depend on an external IdP; SAML/LDAP/SCIM remain outside 3.0.
 
 ## 11. Browser session security
 
@@ -441,6 +454,14 @@ Rules:
 
 ## 13. Information architecture
 
+A visible top-left Workspace selector contains My Workspace, authorized team Workspaces,
+and All Workspaces only for Platform Admin. My Hosts / Team Hosts / Shared with Me
+are scoped views; all inventory, search, counts, graph, audit and select options come
+from filtered Core results. Switch scope without leaking stale cached data. Render actual
+Foundation pages on laptop widths before mobile fallback. Host detail includes owner,
+registered by, services, access, AI access and activity; team detail includes roster,
+roles, registrations, Hosts and sharing. Action confirmations identify scope and IDs.
+
 Primary navigation uses task-oriented groups instead of exposing every page as a root item:
 
 ```text
@@ -453,6 +474,7 @@ Infrastructure
 Access Control
   Access Operations
   Policies
+  Access Requests
   Draft Workspace
 Operations
   Jobs
@@ -466,6 +488,9 @@ Observability
   Saved Views
 Administration
   Users
+  Teams & Workspaces
+  Roles
+  Identity Providers
   System
 ```
 
@@ -492,6 +517,11 @@ Managed Host
 ├── recent decisions/events
 └── Agent lifecycle / diagnostics
 ```
+IPv6 addresses and endpoints, A/AAAA, family-specific ACL matching, link/health and
+diagnostic states must be represented unambiguously; raw literals use applicable bracket
+syntax, and unsupported targets are rejected with a reason rather than silently falling
+back to IPv4. See V30-N01 in [the expansion](V30_TEAM_IPV6_EXPANSION.md).
+
 ## 14. Overview dashboard
 
 The dashboard is operational, not a generic infrastructure-monitoring product.
@@ -536,10 +566,15 @@ Required enrollment UX:
 - Platform-specific guidance exists for Linux, Windows, and macOS where supported.
 - The user can proceed directly from enrollment to Remote Service and policy setup.
 - When Managed Host Approval is enabled, enrollment completion may transition to Pending Approval rather than usable access.
-- Admin-only pre-approved enrollment is explicit and defaults OFF; use is recorded in audit.
+- pre-approved enrollment is explicitly scope-authorized, defaults OFF and is audited.
+- Enrollment Profiles select a reviewed workspace, allowed OS, Host Groups, default
+  services and bounded initial permissions; each issued Zero-Touch command remains
+  fresh, expiring and single-use. A profile is not a reusable enrollment credential.
+- Core records immutable ownership/registrar at claim; a caller cannot supply a foreign
+  workspace or profile, and scope/permission changes invalidate unused grants.
 
 DRL3-3 implements Zero-Touch issuance through the existing Server allocator authority rather
-than a Web-specific credential store. Issuance is Admin-only, TTL remains bounded by the
+than a Web-specific credential store. Issuance requires an explicit scoped enrollment capability, TTL remains bounded by the
 existing Zero-Touch 24-hour ceiling, and Linux/macOS/Windows guidance uses qualified
 Server-local installer artifacts plus the existing allocator CA trust contract. The
 credential-bearing install command is returned only by the issuance response; ordinary
@@ -596,10 +631,10 @@ Managed Host admission is a separate Core state from connectivity and from the e
 trust-revoke/reference-safe-retire lifecycle. Pending Approval Hosts may report bounded
 identity/health but cannot authorize Remote/Internet/AI access or claim mutating Agent Jobs.
 Quarantine preserves inventory, policy references, Remote Services and port reservations
-while denying new authorization involving the Host. Admin-only Approve / Quarantine /
+while denying new authorization involving the Host. Scope-authorized Approve / Quarantine /
 Restore-to-Approved uses a revision-bound Change Plan with explicit impact preview.
 
-DRL3-3 exposes two Admin-only Managed Host lifecycle operations through actor/revision-bound
+DRL3-3 exposes two explicitly privileged scope-checked Managed Host lifecycle operations through actor/revision-bound
 Core Change Plans:
 
 - **Revoke trust** — typed `REVOKE`; marks the current management identity revoked and
@@ -611,6 +646,10 @@ Core Change Plans:
   reference checks run before plan issuance and again under the expected revision at Apply.
   If a policy, group, Remote Service destination, or other supported Core reference still
   depends on the Host, retirement fails closed with no mutation.
+
+Qualify safe reauthentication/key replacement before adding new code: new credential
+and verified approved identity binding, old credential unusable, owner/policy references
+preserved where authorized; do not rebind by host name. See V30-K01.
 
 These operations are deliberately distinct; Web must never label trust revocation as
 deletion or imply that retirement uninstalls software on the remote Host.
@@ -719,14 +758,17 @@ governance, or automatic deletion of the rule as an enforcement requirement.
 The UI states active-connection semantics separately and must not imply an already-
 established connection was terminated merely because a temporary grant expired.
 
-### 19.3 Lightweight JIT Access Request / Approval — P2 Stretch
+### 19.3 Lightweight scoped JIT Access Request / Approval — P1 Must Ship
 
-If the stretch feature ships, an authenticated requester selects one supported Remote /
-Internet / AI resource/grant target, requested TTL, and reason. A local Admin can Approve
-or Deny once. Approval materializes the same authoritative Temporary Access grant used by
-direct operator-set expiry; it does not create a second policy engine. Self-approval,
-multi-stage chains, recurring entitlements, automatic renewal, delegation, and external
-ChatOps/Jira/ServiceNow workflows are excluded. This workflow is not a 3.0 GA blocker.
+An authenticated requester selects one eligible Remote / Internet / AI resource/grant target,
+requested TTL, permissions and reason. One distinct scope-authorized resource-owner reviewer
+can Approve or Deny once. Approval materializes the same authoritative Temporary Access
+grant used by direct operator-set expiry; it does not create a second policy engine.
+Recheck target scope, reviewer authority, expected revision and ceiling before applying.
+No self-approval, multi-stage chains, recurring entitlements, automatic renewal,
+escalation engine, or external ChatOps/Jira/ServiceNow workflows. The UI shows pending,
+approved, denied, expired and revoked states scoped to relevant participants. Use-only
+access never implies resource management rights. See V30-J01.
 
 ## 20. Policy Simulator and Decision Trace
 
@@ -800,11 +842,19 @@ The graph answers:
 
 - who/what can reach this resource;
 - what can this source reach;
-- which Object/Group/rule path produces the effective decision;
+- which authorized Object/Group/rule path produces the effective decision; never expose foreign workspace identities;
 - which relationships would change under the current Draft.
 
 Graph edges are derived from current Core identity/object/policy/Remote Service state.
 The graph is not a general network-discovery or packet-topology system.
+
+The [2027-01-03 Effective Access Analysis refinement](V30_EFFECTIVE_ACCESS_ANALYSIS.md)
+requires the AI Access Core/CLI/JSON increment first. The Web graph consumes that same
+scope-filtered result; distinguish configured, effective, ready and observed access,
+selected complete grant, freshness/unknown state and historical evidence versus current
+simulation. Preview before/after effective access rather than simply deleting a rule's
+edges, and distinguish new admissions from active session/Job effects. This does not
+extend the permitted Plugin/MCP surface.
 
 A Draft overlay visibly separates current access from proposed additions/removals.
 Selecting a path opens the underlying resource/rule and its Decision Trace.
@@ -906,7 +956,7 @@ Diff and rollback reuse Core revision semantics. Backup/restore preserves retain
 identity/order and revision links; restore completion becomes a new lifecycle event after
 restored state is authoritative.
 
-3.0 adds no dedicated Auditor role. Admin / Operator / Read Only reuse the same redacted
+3.0 adds no dedicated Auditor role. Scoped role templates reuse the same redacted
 audit query/export authorization unless later field demand proves a specialized role is
 needed.
 
@@ -1508,8 +1558,8 @@ operator/RBAC/authentication model (local TOTP MFA + recovery + session revocati
 Temporary Access expiry semantics, live-access visibility/cutoff capability limits per
 plane, Managed Host approval/quarantine, Service Account/Public Automation API boundary,
 signed-Webhook delivery contract, Access Hygiene evidence semantics, staged-update rollout
-bounds, optional one-step JIT stretch semantics, parity ledger, Agent RPC/jobs, state
-boundaries, and SLO methodology. SSO/IdP is explicitly outside 3.0.
+bounds, scoped JIT and Workspace semantics, parity ledger, Agent RPC/jobs, state
+boundaries, IPv6 family matrix, optional generic OIDC and SLO methodology.
 
 ### DRL3-1 — Management Scalability Foundation
 
@@ -1517,7 +1567,7 @@ Extract/normalize the shared Core management operations, command/query boundarie
 derived read models, bounded Job Engine, Agent RPC Worker Pool, operational aggregation,
 Temporary Access expiry primitive/time-trust behavior, Managed Host approval state,
 Service Account principal/credential state, signed-Webhook outbox, Access Hygiene derived
-queries, optional lightweight JIT request state, bounded per-plane live-access observation
+queries, scoped lightweight JIT request state, bounded per-plane live-access observation
 inputs, audit/history query layer, and capability inventory. Prove existing CLI behavior is
 unchanged.
 
@@ -1525,12 +1575,12 @@ unchanged.
 
 Package/service lifecycle, browser auth/session/RBAC, local TOTP MFA + recovery,
 session revocation, Overview/Attention, inventory, pending-host approval visibility,
-search/Saved Views, audit/revision/health read views, version drift, Access Hygiene read
+workspace selector, roster and optional generic OIDC; search/Saved Views, audit/revision/health read views, version drift, Access Hygiene read
 views, and Core-without-Web regressions.
 
 ### DRL3-3 — Guided Configuration and Full Management Parity
 
-Enrollment, Managed Host approval/quarantine, Object/Group lifecycle, Agent-owned Remote
+Scoped enrollment and Enrollment Profiles, Managed Host approval/quarantine, Object/Group lifecycle, Agent-owned Remote
 Service RPC, policy management, Temporary Access set/change/clear expiry parity,
 ConfigurationBundle, Service Account/Public Automation API administration, system
 operations, Draft Workspace, Change Plan preview/apply, and complete supported management
@@ -1539,9 +1589,8 @@ parity.
 ### DRL3-4 — Policy Safety, Preview, and Explainability
 
 Policy Simulator/Decision Trace, Time-bounded Temporary Access, Saved Policy Regression
-Tests, Blast Radius Preview, Effective Access Graph, Draft Graph Overlay, and—when the P2
-stretch is implemented—the bounded one-step local JIT request/approval flow over Temporary
-Access.
+Tests, Blast Radius Preview, Effective Access Graph, Draft Graph Overlay, and the required
+bounded one-step scoped request/approval flow over Temporary Access.
 
 ### DRL3-5 — Diagnosis, Health, and Attention
 
@@ -1555,7 +1604,7 @@ termination is conditional by plane and not a 3.0 GA blocker.
 
 Visible Job Engine UX, the approved safe multi-Host operations, and Managed Update /
 Staged Rollout with explicit canary/waves, bounded concurrency, failure pause, and supported
-per-Agent rollback. No broad destructive fleet controls or RMM-style arbitrary package
+per-Agent rollback and verified safe Agent reauthentication. No broad destructive fleet controls or RMM-style arbitrary package
 execution.
 
 ### DRL3-7 — Audit, Lifecycle, and 100-Host Hardening
@@ -1652,8 +1701,8 @@ EFFECTIVE_ACCESS_GRAPH_ACCURACY=PASS
 CONNECTION_DIAGNOSIS=PASS
 TEMPORARY_ACCESS_EXPIRY=PASS
 TEMPORARY_ACCESS_CLOCK_FAIL_CLOSED=PASS
-LIGHTWEIGHT_JIT_GA_REQUIRED=NO
-LIGHTWEIGHT_JIT_REUSES_TEMPORARY_ACCESS=PASS_IF_SHIPPED
+LIGHTWEIGHT_JIT_GA_REQUIRED=YES
+LIGHTWEIGHT_JIT_REUSES_TEMPORARY_ACCESS=PASS
 ACCESS_HYGIENE_EVIDENCE_QUALITY=PASS
 ACCESS_HYGIENE_AUTO_MUTATION=0
 LIVE_ACCESS_VISIBILITY=PASS
@@ -1749,7 +1798,7 @@ is unchanged by this design.
 **State/migration impact:** future implementation adds Core-owned operator identity,
 local MFA metadata, Temporary Access expiry, Emergency New-Access Cutoff state, Managed
 Host approval state, Service Accounts/credential metadata, signed-Webhook configuration/
-outbox state, optional lightweight JIT request state, and Web configuration/session
+outbox state, scoped lightweight JIT request state, and Web configuration/session
 metadata with ordered SQLite migration. Access Hygiene and live-access observations remain
 derived/operational rather than policy authority. Existing identity/Object/policy/Remote
 Service data remains authoritative and is not copied into a Web schema.
@@ -1810,7 +1859,7 @@ another product category.
 | Twingate Access Graph | Adopt Effective Access Graph tied to actual DRLink policy/resource semantics |
 | Twingate path-based troubleshooting | Adopt Connection Diagnosis that separates policy from data-path/target failures |
 | Teleport inventory/version visibility | Adopt Agent/platform/version drift and attention |
-| Teleport/Twingate role separation | Adopt Admin / Operator / Read Only; avoid role proliferation |
+| Teleport/Twingate role separation | Adopt scoped roles and delegation; avoid role proliferation |
 | NetBird Control Center / draft visualization | Adopt current-vs-draft graph overlay and fast relationship navigation |
 | NetBird notifications / Tailscale Webhooks | Adopt one generic signed HTTPS event Webhook with bounded local delivery; direct Email/Slack adapters remain later |
 | Tailscale Device Approval | Adopt optional Managed Host Approval / Quarantine plus pre-approved enrollment |
@@ -1828,20 +1877,20 @@ another product category.
 | Boundary sinks + sensitive-field controls | Adopt bounded local sink semantics and schema-aware redaction |
 | NetBird audit + traffic events | Adopt searchable management/access separation on SQLite; no analytics datastore |
 | ngrok audit/log export + Traffic Inspector | Adopt exportability only; do not add payload/body inspection or request replay |
-| Tailscale external identity + MFA + recovery admin | Adopt local MFA/session recovery patterns only; SSO/IdP is excluded from 3.0 |
+| Tailscale external identity + MFA + recovery admin | Adopt local MFA/session recovery and optional generic OIDC |
 | Cloudflare MFA + bounded/revocable sessions | Adopt local MFA/session lifetime/revocation for Web admin; do not proxy application identity |
-| Twingate Admin MFA + Ephemeral Access | Adopt local MFA and time-bounded policy access; permit only the bounded one-step local JIT stretch flow over Temporary Access |
-| Teleport SSO/MFA + access/session TTL | Adopt MFA/TTL plus only the bounded one-step local JIT stretch flow; SSO and full identity-governance/session-recording scope remain excluded |
+| Twingate Admin MFA + Ephemeral Access | Adopt local MFA and time-bounded policy access; require only the bounded one-step scoped JIT flow over Temporary Access |
+| Teleport SSO/MFA + access/session TTL | Adopt MFA/TTL, optional generic OIDC and bounded one-step scoped JIT; full identity-governance/session recording remain excluded |
 | Boundary active session list/cancel | Adopt live-access visibility and new-access cutoff; active termination only where DRLink/upstream owns the lifecycle |
 | Zscaler authentication/idle timeout + session termination policy | Adopt local session/temporary-access lifetime semantics without broad ZTNA/SWG expansion |
-| OpenZiti external identity + fine-grained permissions | Reinforces RBAC value only; SSO/IdP and clustered overlay-controller scope are not adopted for 3.0 |
-| NordLayer SSO/MFA + posture | Adopt the MFA pattern only; SSO and posture/MDM remain outside DRLink 3.0 |
+| OpenZiti external identity + fine-grained permissions | Reinforces scoped RBAC; clustered overlay-controller scope remains excluded |
+| NordLayer SSO/MFA + posture | Adopt MFA and optional generic OIDC; posture/MDM remains outside DRLink 3.0 |
 | Tailscale Device Approval + pre-approved auth keys | Adopt Pending Approval / Approved / Quarantined Managed Host admission and explicit pre-approved enrollment |
 | Tailscale OAuth clients + NetBird public API/service users | Adopt separate Automation API + scoped local Service Accounts; keep browser API private |
 | Tailscale signed webhooks + NetBird/Twingate notifications | Adopt generic signed webhook + bounded delivery health; native channel adapters later |
 | Tailscale update visibility + Teleport Managed Updates/canaries | Adopt bounded manual staged Agent update rollout; no recurring scheduler/generic RMM |
 | Twingate usage-based auto-lock | Adopt evidence-quality Access Hygiene recommendations; no automatic access removal |
-| Teleport/Twingate Access Requests | Keep only one-step Temporary-Access-backed P2 stretch; no full workflow/governance engine |
+| Teleport/Twingate Access Requests | Require one-step scoped Temporary-Access flow; no full workflow/governance engine |
 
 ### 38.1 Review reference set
 
@@ -1907,7 +1956,7 @@ automatically alter 3.0 scope after DRL3-0 freezes it.
 ### 38.2 Explicit competitive-feature deferrals
 The following are intentionally **not** 3.0 GA requirements:
 
-- full multi-stage JIT/access-request/identity-governance workflow beyond the bounded one-step stretch flow;
+- full multi-stage JIT/access-request/identity-governance workflow beyond the bounded one-step scoped flow;
 - session recording;
 - browser SSH/RDP terminal;
 - credential vault/injection;
@@ -1919,17 +1968,16 @@ The following are intentionally **not** 3.0 GA requirements:
 - large-fleet rollout/orchestration.
 
 Direct Email/Slack/Teams notification adapters beyond the generic signed Webhook,
-SSO/IdP integration (including OIDC/SAML/LDAP/SCIM), GitOps editor locking, and continuous
+SAML/LDAP/SCIM integration, GitOps editor locking, and continuous
 external audit/SIEM streaming remain later capabilities. Full multi-stage JIT/access-
 request governance, device posture/MDM, session recording, credential vault/injection,
-and payload replay remain outside 3.0. The bounded one-step local JIT flow is P2 stretch
-and is not a GA blocker.
+and payload replay remain outside 3.0. The bounded one-step scoped JIT flow is P1 required.
 
 Local TOTP MFA + recovery, time-bounded Temporary Access, Live Access Visibility,
 Emergency New-Access Cutoff, Managed Host Approval / Quarantine, Managed Update / Staged
 Rollout, Public Automation API + Service Accounts, generic Signed Event Webhook, Access
 Hygiene Recommendations, and manual filtered NDJSON audit export are part of 3.0 GA. The
-bounded one-step local JIT request/approval flow is P2 stretch and not a GA blocker. Active
+bounded one-step scoped JIT request/approval flow is P1 required. Active
 connection termination remains conditional by plane and is not a GA blocker.
 
 ## 39. 3.0 scope-freeze contract

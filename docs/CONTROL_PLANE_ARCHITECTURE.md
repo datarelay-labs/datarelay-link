@@ -1545,9 +1545,25 @@ Rules:
 - reusable browser/MFA secrets never become normal audit, support-bundle, or frontend state;
 - browser sessions remain bounded, server-validated, and explicitly revocable.
 
-SSO/OIDC/IdP integration is outside Data Relay Link 3.0. Adding it later requires a separate
-field-demand/product decision and must not weaken local recovery or create Core dependence
-on external identity infrastructure.
+Generic OIDC becomes an optional 3.0 authentication adapter per the 2026-12-29 owner
+update; no external identity infrastructure is required. Stable issuer/subject binding,
+explicit approved claim mapping to local memberships, scoped capabilities and session
+revocation remain Core authority, with offline local MFA recovery preserved. No SAML,
+LDAP, SCIM or IdP platform.
+
+### 46.1.1A Workspace ownership and dual-stack Core contract
+
+See [V30_TEAM_IPV6_EXPANSION](V30_TEAM_IPV6_EXPANSION.md) for required immutable Workspace
+ownership, membership bindings, resource-specific grants and expanded family-aware
+transport/policy invariants. One SQLite authority and shared management evaluator enforce
+scope before returning any query or allowing mutation/approval/Job; UI selectors do not
+grant permission. Platform resources remain separately authorized, role delegation cannot
+exceed the caller's ceiling, actual OS/data-plane policy remains required, and scope/version
+migration and recovery preserve ownership and revocation. Existing port/FRP and access
+planes gain explicit IPv4/IPv6 families with collision-safe listeners, correct mapped-address
+handling and same authorization/audit semantics; no new transport protocol is implied.
+Enrollment profiles issue only one-time scope-bound grants; verify and extend existing
+Agent key recovery if necessary without name-based identity substitution.
 
 ### 46.1.2 Time-bounded Temporary Access
 
@@ -1659,14 +1675,15 @@ its own state-preservation/health/rollback behavior. Rollout state is operationa
 no writer transaction waits on Agent execution. Recurring scheduling and general-purpose
 software deployment remain outside 3.0.
 
-### 46.1.8 Lightweight JIT Access Request / Approval — P2 stretch
+### 46.1.8 Lightweight scoped JIT Access Request / Approval — P1 required
 
-If implemented, a request contains requester identity, one supported resource/grant target,
-requested TTL, and reason. One authorized local Admin reviews Approve/Deny. Approval creates
-the existing authoritative Temporary Access representation and therefore inherits the same
-evaluator, expiry, preview, audit, backup/restore, and cutoff semantics. Self-approval,
-multi-stage chains, delegation, recurring access review, external workflow engines, and
-automatic renewal are excluded. The stretch flow is not a 3.0 GA dependency.
+A request contains requester identity, resource scope and one supported target, permissions,
+TTL and reason. One distinct scope-authorized resource owner/reviewer approves or denies.
+Core rechecks requester/reviewer capability, resource scope, current revision, platform
+ceiling and expiry before creating normal Temporary Access. The existing evaluator,
+cutoff/audit and recovery state remain authoritative. Self-approval, multi-stage chains,
+escalation engine, recurring access review, external workflow engines and automatic
+renewal are excluded. Shared use does not imply management rights.
 
 ### 46.2 Data Relay Link 3.0 management scalability boundary
 

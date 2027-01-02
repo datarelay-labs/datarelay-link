@@ -590,7 +590,10 @@ At minimum, the exact candidate must prove:
 ```text
 Core + CLI remain complete without Web
 Web management capability parity
-Admin / Operator / Read Only authorization
+Workspace-scoped Platform Admin / Team Admin / Host Operator / Policy Manager / Viewer authorization
+IPv4/IPv6 real transport and access qualification
+optional generic OIDC with independent local MFA/recovery
+scoped enrollment profiles, one-step temporary access approval and safe Agent trust recovery
 shared Change Plan semantics across CLI/Web/Bundle
 Policy Simulator / Decision Trace parity
 saved policy regression tests
@@ -727,14 +730,28 @@ live-access visibility with an emergency new-access cutoff workflow, Managed Hos
 admission/quarantine, bounded staged Agent updates, a separate public Automation API with
 scoped Service Accounts, signed generic webhook notifications, and read-only Access Hygiene.
 
-**Scope discipline:** Full JIT/access-request approval, session recording, browser
+**2026-12-29 3.0 owner expansion:** [V30_TEAM_IPV6_EXPANSION](V30_TEAM_IPV6_EXPANSION.md)
+requires scoped personal/team Core RBAC and UI, IPv4/IPv6, optional generic OIDC,
+Enrollment Profiles, one-step scoped JIT and qualifying existing safe Agent
+reauthentication/key replacement (fix gaps only). This is 3.0-only planned scope,
+not a 2.4 feature change or verified implementation.
+
+**2027-01-03 3.0 owner refinement:** [Effective Access Analysis](V30_EFFECTIVE_ACCESS_ANALYSIS.md)
+strengthens the existing DRL3-4 capabilities rather than introducing an ontology subsystem.
+Deliver the AI Access CLI/JSON slice first, reusing Core evaluation and audit, then
+Web visualization. The four customer questions are identity reach, reciprocal Host
+access, actual denial explanation and change impact. Preserve policy storage, scoped
+RBAC, human-confirmed Change Plans and explicit limits on OS permissions and observed
+sessions; no automatic grants. Start after the 2.4 release is finalized.
+
+**Scope discipline:** Full multi-stage JIT/access-request governance, session recording, browser
 terminals, device-posture/MDM, broad discovery, SIEM/reporting, external HA/multi-region
 control, and large-fleet orchestration are not 3.0 goals. Native Email/Slack/Teams
-notification adapters beyond the required generic signed webhook, SSO/IdP integration,
+notification adapters beyond the required generic signed webhook, provider-specific identity integrations,
 SAML/LDAP/SCIM provisioning, GitOps locking, and continuous external audit/SIEM streaming
 remain later/demand-driven.
 
-A bounded one-step local JIT request/approval that reuses Temporary Access is P2 stretch only; multi-stage identity governance remains excluded.
+A bounded one-step scoped JIT request/approval that reuses Temporary Access is P1 required for 3.0; multi-stage identity governance remains excluded.
 
 **Reason:** Improve day-to-day operation and troubleshooting without changing Data Relay
 Link into a different product category or forcing repeated Core redesign.
@@ -749,14 +766,12 @@ supports offline-capable local TOTP MFA per operator, bounded/revocable browser 
 and local recovery. MFA is disabled by default and a Web Admin enables it per user. The
 user completes their own TOTP enrollment on the next password sign-in and receives
 one-time recovery codes directly; the Admin never receives the user's TOTP seed.
-SSO/OIDC/IdP integration is excluded from 3.0; the product remains fully operable in
-isolated environments without external identity infrastructure.
+Generic OIDC is optional at deployment in 3.0 and maps only approved identities and claims to local scope bindings. The product remains fully operable in isolated environments without external identity infrastructure.
 
 **P1 product value — Temporary Access:** Add server-authoritative expiry to supported
 Remote / Internet / AI Access grants. Expiration automatically denies new authorization
 and is visible/audited. Scope stops at set/change/clear expiry, policy evaluation,
-CLI/Bundle/Web parity, preview/test, backup/restore, and Attention. No requester/approver
-workflow, recurring schedule, automatic renewal, or implicit active-session termination.
+CLI/Bundle/Web parity, preview/test, backup/restore, and Attention. Only the scoped one-step JIT approval below; no recurring schedule, automatic renewal, or implicit active-session termination.
 
 **P1 operations value — Live Access Visibility:** Show bounded current-use state each
 access plane can actually prove. Exact per-connection state, aggregate state, and UNKNOWN
@@ -800,12 +815,12 @@ as stale Hosts, unused standing access, orphaned references, expiring credential
 long-lived grants. Every recommendation must state evidence quality and must not auto-lock,
 auto-delete, or rewrite policy in 3.0.
 
-**P2 stretch — Lightweight JIT Access Request / Approval:** If implementation capacity
-remains after P0/P1 completion, add one local requester -> Admin approve/deny flow that
-materializes a normal time-bounded Temporary Access grant with reason, TTL, actor, and
-audit. No multi-stage approval graph, delegation engine, recurring entitlement review,
-external ChatOps/Jira/ServiceNow dependency, or automatic renewal is part of this stretch
-scope. This capability is not a 3.0 GA blocker.
+**P1 — Lightweight scoped JIT Access Request / Approval:** One requester and distinct
+scope-authorized owner reviewer create the existing normal time-bounded Temporary Access
+grant with reason, TTL and audit. Approver must be authorized for the precise resource
+and ceiling at apply time. No multi-stage approval graph, escalation engine, recurring
+entitlement review, external ChatOps/Jira/ServiceNow dependency or automatic renewal.
+Use-only grant is not a management delegation.
 
 **P2/conditional — Active connection termination:** Per-connection kill is not a 3.0 GA
 requirement for Remote Access and must not require an FRP fork. It may ship per plane where
@@ -835,13 +850,12 @@ is never an enforcement dependency; native Email/Slack/Teams adapters remain lat
 identify stale/unused/orphaned/action-required access with explicit UNKNOWN_EVIDENCE when
 coverage is incomplete. 3.0 recommendations never auto-revoke or auto-delete access.
 
-**P2 stretch — Lightweight JIT:** A one-step request/reviewer flow may materialize the
-existing Temporary Access grant if it requires no new identity/workflow platform. It is not
-a 3.0 GA blocker.
+**P1 — Lightweight scoped JIT:** The one-step request/reviewer flow materializes the
+existing Temporary Access grant without a new policy/workflow platform.
 
-**Not promoted:** SSO/IdP, multi-stage JIT governance, device posture/MDM, session recording,
-credential vaulting, payload replay, SCIM, generic RMM, and general identity governance
-remain outside 3.0.
+**Not promoted:** SAML/LDAP/SCIM, multi-stage JIT governance, device posture/MDM,
+session recording, credential vaulting, payload replay, generic RMM, general identity
+governance, and UDP remain outside 3.0.
 
 **Reason:** These additions close repeated day-2 operator expectations while reusing the
 existing Core, policy, audit, Attention, Job, and update foundations instead of changing

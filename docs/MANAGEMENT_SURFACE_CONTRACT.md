@@ -46,7 +46,7 @@ This contract does **not**:
 - expose secrets, enrollment credentials, private keys, OAuth tokens, or protected
   recovery material through ordinary management tools;
 - make active Remote Access connection termination a 3.0 GA requirement;
-- add SSO/IdP to 3.0.
+- require an external IdP, provider-specific identity platform, SAML/LDAP/SCIM; generic OIDC is an optional 3.0 adapter.
 
 ## 3. Authority and component boundary
 
@@ -55,7 +55,9 @@ This contract does **not**:
 The Core Management Service owns:
 
 - resource validation and reference resolution;
-- RBAC / AI Access authorization;
+- RBAC / AI Access authorization; immutable Workspace/role/resource ownership, explicit
+  delegation and scoped query/write/reference validation for authenticated management
+  actors and scoped non-human identities; see [V30_TEAM_IPV6_EXPANSION](V30_TEAM_IPV6_EXPANSION.md);
 - policy evaluation and policy-test/explain behavior;
 - Change Plan generation;
 - security impact / blast-radius calculation;
@@ -71,7 +73,7 @@ The Core Management Service owns:
 - Service Account authorization for the Public Automation API;
 - signed event-Webhook configuration/delivery health;
 - Access Hygiene derived recommendations;
-- optional lightweight JIT request state that only materializes Temporary Access.
+- required lightweight scoped JIT request state that only materializes Temporary Access.
 
 No adapter may reproduce these semantics independently.
 
@@ -364,7 +366,12 @@ NO          intentionally not exposed in 3.0
 | Public Automation API / Service Accounts | FULL local administration | FULL administration/status | NO | separate adapter/credentials; management-automation-admin controls principal lifecycle |
 | Signed Event Webhook | FULL | FULL | READ status only | dedicated management-webhook for config; Plugin cannot receive signing secret |
 | Access Hygiene recommendations | FULL | FULL | READ | derived evidence; never auto-mutates |
-| Lightweight JIT request/approval | FULL if stretch ships | FULL if stretch ships | NO by default | P2 stretch; dedicated management-access-request; approval creates Temporary Access |
+| Workspace-scoped management | FULL | FULL | Existing allowed operations scoped | P0; all list, detail, reference and mutation gates in Core, authenticated management actor |
+| Native IPv4/IPv6 transport/config | FULL | FULL | Existing allowed operations scoped | P0; family-aware validation, audit, policy and endpoint state |
+| Optional generic OIDC | FULL | FULL | NO by default | P1; local recovery remains |
+| Enrollment Profiles | FULL | FULL | Existing allowed operations scoped | P1; every issued credential is one-time and scope-bound |
+| Lightweight JIT request/approval | FULL | FULL | NO by default | P1 scoped; dedicated management-access-request; approval creates Temporary Access |
+| Safe Agent reauthentication | FULL | FULL | NO by default | Verify existing lifecycle and close gaps; privileged reviewed identity recovery |
 | Broad/destructive fleet actions | NO | NO | NO | outside 3.0 |
 | ConfigurationBundle test/diff | FULL | FULL | READ | no secret distribution |
 | ConfigurationBundle apply | FULL | FULL | NO by default | may be separately designed later |
@@ -633,14 +640,16 @@ secret-safe events with stable IDs and signatures; the Plugin may inspect health
 receives signing secrets. Access Hygiene is OBSERVE-only derived output with evidence
 quality and cannot trigger automatic lock/delete/policy mutation.
 
-### 9.9 Lightweight JIT request / approval — P2 stretch
+### 9.9 Lightweight scoped JIT request / approval — P1 required
 
-If shipped, requester and reviewer are distinct principals. One Admin Approve/Deny action
-may create the same Temporary Access grant already defined by Core. Review requires the
-dedicated `management-access-request-review` permission in addition to Admin role; direct
-`management-temporary-access` authority alone does not imply reviewer authority. Multi-stage
-approval, self-approval, recurring entitlements, external workflow engines, and automatic
-renewal are outside the stretch contract. Plugin approval is disabled by default.
+Requester and reviewer are distinct principals. One scope-authorized resource-owner
+review action creates the existing authoritative Temporary Access representation.
+Review requires dedicated `management-access-request-review` capability within the
+resource scope and ceiling; direct `management-temporary-access` authority alone does
+not imply reviewer authority. Recheck actor, resource, immutable scope, current revision
+and grant limits when applying. Multi-stage approval, self-approval, recurring
+entitlements, external workflow engines and automatic renewal are outside contract.
+Plugin approval disabled by default; no new unrestricted management MCP operation.
 
 ## 10. Web / Plugin experience relationship
 

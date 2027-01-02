@@ -21,9 +21,14 @@ that users of mature secure-connectivity products reasonably expect.
 | P1 | Signed Generic Webhook Notifications | GA Must Ship |
 | P1 | Access Hygiene / Stale Access Review | GA Must Ship, recommendation-only |
 | P1 | Controlled Egress Proxy User Authentication | GA Must Ship; optional per rule, TLS-protected Basic. Design: `CONTROLLED_EGRESS.md` 27A |
-| P2 | Lightweight one-step JIT Access Request / Approval | Stretch, non-blocking |
+| P0 | Personal and Team Workspace / scoped Core management | GA Must Ship |
+| P0 | IPv4/IPv6 dual-stack | GA Must Ship |
+| P1 | Optional generic OIDC | GA Must Ship capability; deployed configuration optional |
+| P1 | Scoped Enrollment Profiles | GA Must Ship |
+| P1 | Lightweight scoped one-step JIT Access Request / Approval | GA Must Ship |
+| P1 | Safe Agent reauthentication/key replacement | Verify current lifecycle and close gaps |
 
-The existing exclusions remain: no SSO/IdP requirement, device-posture/MDM platform,
+See the [2026-12-29 competitive delta and requirements](V30_TEAM_IPV6_EXPANSION.md). The existing exclusions remain: no external IdP dependency, SAML/LDAP/SCIM, device-posture/MDM platform,
 session recording, browser SSH/RDP terminal, credential vault, broad application discovery,
 SIEM platform, HA/multi-region control plane, or hundreds/thousands-host orchestration.
 
@@ -113,7 +118,7 @@ from management-trust revoke or reference-safe retirement.
 - Quarantine explains that normal policy is preserved and only the admission override is
   changing.
 - Web never calls quarantine "delete", "revoke", or "retire".
-- Guided enrollment offers an explicit Admin-only **Pre-approve this enrollment** option,
+- Guided enrollment offers an explicit scope-authorized **Pre-approve this enrollment** option,
   default OFF.
 
 ### 4.3 CLI acceptance
@@ -138,7 +143,7 @@ impact confirmation. Existing revoke/retire commands remain separate.
 - Admin can Approve, Quarantine, or Restore with Change Plan preview.
 - Operator/Read Only cannot grant admission authority unless explicitly mapped by the
   frozen RBAC contract.
-- Pre-approved enrollment issuance is Admin-only and display-once credential semantics
+- Pre-approved enrollment issuance requires explicit scoped capability and display-once credential semantics
   remain unchanged.
 
 ### 4.5 Automation API / MCP acceptance
@@ -505,37 +510,24 @@ ACCESS_HYGIENE_NO_AUTO_REVOKE=PASS
 ACCESS_HYGIENE_CORE_WEB_API_MCP_PARITY=PASS
 ```
 
-## 9. P2 Stretch — Lightweight one-step JIT Access Request / Approval
+## 9. P1 Required — Lightweight scoped one-step JIT Access Request / Approval
 
-This is explicitly **not a 3.0 GA blocker**.
-
-It may ship only if it can be implemented as a thin request record over the existing
-Temporary Access grant and current authenticated principals.
-
-Maximum 3.0 stretch scope:
-- requester selects an existing eligible Temporary Access target/template;
-- supplies reason + bounded duration;
-- one authorized reviewer approves or denies;
-- approval materializes the normal Temporary Access grant;
-- expiry/enforcement/audit remain exactly the existing Temporary Access implementation;
-- request/decision status visible in Web/CLI and optionally by signed webhook.
-
-Not allowed:
-- multi-stage approval chains;
-- delegation/escalation engine;
-- recurring/auto-renew access;
-- Jira/ServiceNow dependency;
-- new enterprise identity/governance subsystem;
-- approval that bypasses policy evaluation or Change Plan semantics.
-
-If implementing this slice requires a new identity plane, workflow engine, or FRP changes,
-defer it to later 3.x.
+Required for team collaboration; only a thin request record over existing Temporary Access
+and current authenticated scoped principals, not a second policy/workflow platform.
+Requester selects an existing eligible resource/target/template and bounded duration,
+permission and reason; one distinct, resource-owner authorized reviewer approves/denies.
+Core rechecks scope, references, role, ceiling, expected revision and TTL at approval.
+Status is visible in scoped Web/CLI and optionally by signed webhook; only the canonical
+Temporary Access evaluator grants/revokes use. No multi-stage chains, escalation, recurring
+or auto-renew access, ticketing dependency, new enterprise governance or bypass of Change Plan.
+Other additions and official UI research are in V30_TEAM_IPV6_EXPANSION.md.
 
 ## 10. Phase placement
 
 ```text
 DRL3-0
-  freeze admission state, Automation API/service-account auth, webhook envelope/signing,
+  freeze workspace/RBAC, address families, identity/recovery, enrollment profile, scoped JIT,
+  admission state, Automation API/service-account auth, webhook envelope/signing,
   access-hygiene evidence rules, staged-update risk/rollback contract
 
 DRL3-1
@@ -553,7 +545,7 @@ DRL3-3
 
 DRL3-4
   admission/quarantine and hygiene findings participate in preview/graph/explain;
-  existing Temporary Access remains JIT substrate
+  existing Temporary Access remains the required scoped one-step JIT substrate
 
 DRL3-5
   Access Hygiene + Attention integration; webhook event production/delivery health
@@ -581,16 +573,21 @@ Signed Generic Webhook Notifications
 Access Hygiene / Stale Access Review
 ```
 
-### Stretch, not release-blocking
+### 2026-12-29 required additions (see V30_TEAM_IPV6_EXPANSION.md)
 
 ```text
-Lightweight one-step JIT Access Request / Approval
+Workspace-scoped management
+IPv4/IPv6 dual-stack
+Optional generic OIDC capability
+Scoped Enrollment Profiles
+Lightweight scoped one-step JIT
+Safe Agent reauthentication (verify existing, close gaps)
 ```
 
 ### Remains later/out
 
 ```text
-SSO/OIDC/SAML/LDAP/SCIM
+SAML/LDAP/SCIM and full identity-provider platform
 multi-stage JIT governance
 device posture / MDM
 session recording / browser terminal

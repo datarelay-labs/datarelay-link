@@ -265,6 +265,14 @@ Release qualification must retain real interoperability evidence for every host 
 
 ## 11. Data Relay Link 3.0 management MCP boundary
 
+The planned 2026-12-29 [Workspace and IPv6 requirements](V30_TEAM_IPV6_EXPANSION.md)
+bind human, AI Identity and Service Account management permissions to explicit resource
+scopes; existing per-person MCP credentials do not by themselves authorize modifying other
+teams' resources. Scope authorization, existing AI Access checks, Agent-local approved
+execution account and server:self authorization are separate requirements. Any admitted
+management MCP operation must use the same Core scoped authorization, filtered results and
+revision checks as Web/CLI/API. No additional general administrative MCP surface is implied.
+
 The current v2.4 target focuses AI Access on authorized Managed Host operations. Data Relay
 Link 3.0 may additionally expose a bounded product-management MCP surface, but that surface
 must follow `MANAGEMENT_SURFACE_CONTRACT.md`.
