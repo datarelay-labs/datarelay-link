@@ -392,7 +392,7 @@ class AccessPolicyDispatch(unittest.TestCase):
             if builtin not in svcs:
                 svcs.append(builtin)
         svc_idx = str(svcs.index("test-http") + 1)
-        set_wizard_io(ScriptedIO([src_idx, dst_idx, svc_idx, "y", "1"]))
+        set_wizard_io(ScriptedIO([src_idx, dst_idx, svc_idx, "y", "Permanent", "1"]))
         rc, _out, err = self._run("set", "remote-access", "human-rule")
         set_wizard_io(None)
         self.assertEqual(rc, 0, err)

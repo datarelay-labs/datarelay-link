@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import io
 import json
+import logging
 import os
 import pwd
 import shutil
@@ -602,8 +603,9 @@ class WhenSomethingFailsOnTheHost(Base):
         self.block(self.one)
         self.one.heartbeat()
         with mock.patch.object(lifecycle, "heartbeat_once", wraps=lifecycle.heartbeat_once) as beats, \
-                self.assertNoLogs("drlink_agent_lifecycle", "WARNING"):
+                mock.patch.object(logging.getLogger("drlink_agent_lifecycle"), "warning") as warned:
             self.assertIsNotNone(self.one.heartbeat())
+        warned.assert_not_called()
         self.assertEqual(beats.call_count, 1)
 
 

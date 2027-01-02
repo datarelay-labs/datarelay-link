@@ -316,14 +316,17 @@ def _approval_step(plane, io, target) -> None:
         names = [name for name, _client in hosts]
         _emit(io, "No OS account is approved for AI commands on %s%s yet." % (
             ", ".join(names[:5]), " and %d more" % (len(names) - 5) if len(names) > 5 else ""))
+        problem = ""
         try:
             if _ask_yes_no(io, "Approve one now? Without it AI commands stay refused there", default=True):
                 accounts.approve_step(plane, io, hosts)
                 return
         except WizardCancelled:
-            pass
+            problem = "Cancelled."
         except ControlPlaneError as exc:
-            _emit(io, "ERROR: %s" % str(exc).removeprefix("ERROR:").strip())
+            problem = "ERROR: %s" % str(exc).removeprefix("ERROR:").strip()
+        if problem:
+            _emit(io, problem)
         _emit(io, "Nothing was approved. Later: sudo drlink set managed-host")
     if accounts.undecided(plane, _target_hosts(plane, target)):
         wizard.aside(io, approve)

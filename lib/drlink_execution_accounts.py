@@ -373,8 +373,10 @@ def menu(plane, io, client) -> int:
 # -- from the AI Access Wizard ----------------------------------------------------
 def undecided(plane, hosts) -> list:
     """(name, client) of the hosts that an approval here would make usable."""
-    return [(name, client) for name, client in hosts if (found := host_execution(plane, client))["managed"] is not None
-            and not found["managed"]["blocked"] and found["state"] in ("none", "withdrawn", "reenrolled", "unknown")]
+    def missing(found):
+        return (found["managed"] is not None and not found["managed"]["blocked"]
+                and found["state"] in ("none", "withdrawn", "reenrolled", "unknown"))
+    return [(name, client) for name, client in hosts if missing(host_execution(plane, client))]
 
 
 def approve_step(plane, io, hosts) -> None:

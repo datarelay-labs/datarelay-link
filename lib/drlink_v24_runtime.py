@@ -468,15 +468,16 @@ def set_execution_block(blocked,root=None) -> dict:
     decision of the Server applies again with the next heartbeat."""
     if os.geteuid()!=0:
         raise ControlPlaneError("This needs an administrator of this host")
+    def known_enrollment():
+        try:return agent_execution_enrollment(root)
+        except Exception:return ""         # a stop does not need the identity of this host
     def end_approval():
         record=load_agent_execution_record(root)
         if record is not None and record["profile"] is not None:
             persist_approved_agent_execution(root,None,expected_generation=record["generation"])
     with _execution_policy_lock(root):
         receipt=dict(local_execution_receipt(root),blocked=bool(blocked),state="blocked" if blocked else "none",reason="")
-        if not receipt["enrollment"]:
-            try:receipt["enrollment"]=agent_execution_enrollment(root)
-            except Exception:pass          # a stop does not need the identity of this host
+        receipt["enrollment"]=receipt["enrollment"] or known_enrollment()
         if not blocked:
             end_approval()                 # what was approved before the stop does not come back with its end
             return _store_execution_receipt(root,receipt)
