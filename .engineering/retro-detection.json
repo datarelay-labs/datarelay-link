@@ -1167,6 +1167,81 @@
      "Names.test_a_menu_names_its_own_items_and_says_plainly_what_there_is"
     ]
    }
+  },
+  {
+   "id": "UAT-13-expiry-not-asked",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing",
+   "note": "A new access rule was stored as permanent without a word",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_a_new_rule_asks_how_long_it_is_valid_and_assumes_nothing"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-finished-move-asked-again",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_finished_move_is_not_asked_for_again",
+   "note": "The move menu ended in an ERROR when nothing was left to move",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_finished_move_is_not_asked_for_again"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-groups-step-without-an-end",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_the_groups_step_ends_in_the_menu_of_the_host",
+   "note": "Only 0 Back led out of the groups step after a group was chosen",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_the_groups_step_ends_in_the_menu_of_the_host"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-installation-explains-errors-that-did-not-happen",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-agent-install-approval.py"
+   ],
+   "expect": "FAIL: TheCompletionScreen.test_the_whole_screen",
+   "note": "The end of an installation explained logins and local approvals at length",
+   "selectors": {
+    "tests/test-agent-install-approval.py": [
+     "TheCompletionScreen.test_the_whole_screen"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-approval-on-each-host",
+   "class": "C1",
+   "fix": "94de92e8",
+   "tests": [
+    "tests/test-v24-real-managed-host-executor.py"
+   ],
+   "expect": "FAIL: RealManagedHostExecutorTests.test_uei_refusal_names_the_owner_steps_only_to_an_identity_of_this_host",
+   "note": "The refusal sent the owner to the terminal of each host",
+   "selectors": {
+    "tests/test-v24-real-managed-host-executor.py": [
+     "RealManagedHostExecutorTests.test_uei_refusal_names_the_owner_steps_only_to_an_identity_of_this_host"
+    ]
+   }
   }
  ]
 }
