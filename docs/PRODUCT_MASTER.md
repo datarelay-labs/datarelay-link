@@ -736,6 +736,14 @@ Enrollment Profiles, one-step scoped JIT and qualifying existing safe Agent
 reauthentication/key replacement (fix gaps only). This is 3.0-only planned scope,
 not a 2.4 feature change or verified implementation.
 
+**2027-01-03 3.0 owner refinement:** [Effective Access Analysis](V30_EFFECTIVE_ACCESS_ANALYSIS.md)
+strengthens the existing DRL3-4 capabilities rather than introducing an ontology subsystem.
+Deliver the AI Access CLI/JSON slice first, reusing Core evaluation and audit, then
+Web visualization. The four customer questions are identity reach, reciprocal Host
+access, actual denial explanation and change impact. Preserve policy storage, scoped
+RBAC, human-confirmed Change Plans and explicit limits on OS permissions and observed
+sessions; no automatic grants. Start after the 2.4 release is finalized.
+
 **Scope discipline:** Full multi-stage JIT/access-request governance, session recording, browser
 terminals, device-posture/MDM, broad discovery, SIEM/reporting, external HA/multi-region
 control, and large-fleet orchestration are not 3.0 goals. Native Email/Slack/Teams
