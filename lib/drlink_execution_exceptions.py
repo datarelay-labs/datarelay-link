@@ -24,7 +24,9 @@ from drlink_control_db import (
     AGENT_PLATFORM_KEY,
     EXECUTION_EXCEPTION_MAX_DAYS,
     ControlPlaneError,
+    agent_execution_details,
     execution_exception,
+    execution_policy_refusal,
     utc_now_iso,
 )
 
@@ -76,8 +78,9 @@ def review(conn, now=None):
     if _columns(conn, "ai_execution_exceptions"):
         ended = {row[0]: row[1] or row[2] for row in conn.execute(
             "SELECT client_id,withdrawn_at,expires_at FROM ai_execution_exceptions")}
+    reports = bool(_columns(conn, "system_meta"))
     platforms = dict(conn.execute("SELECT substr(key,?),value FROM system_meta WHERE key GLOB ?", (
-        len(AGENT_PLATFORM_KEY) + 1, AGENT_PLATFORM_KEY + "*"))) if _columns(conn, "system_meta") else {}
+        len(AGENT_PLATFORM_KEY) + 1, AGENT_PLATFORM_KEY + "*"))) if reports else {}
     names = ["id", "label", "last_seen", "agent_heartbeat_at", "ai_executor_platform", "ai_execution_version", "ai_execution_profile_json"]
     query = "SELECT %s FROM clients WHERE trust_status='trusted' AND lower(status) NOT IN " \
             "('retired','removed','deleted') ORDER BY label" % ",".join(n if n in have else "NULL" for n in names)
@@ -87,8 +90,15 @@ def review(conn, now=None):
         host = {"id": item["id"], "host": item["label"] or item["id"], "last_seen": max(filter(None, (item["last_seen"], item["agent_heartbeat_at"])), default=None),
                 "named_by_rule": covered is None or item["id"] in covered, "remedy": ""}
         profile = json.loads(item["ai_execution_profile_json"] or "null")
+        refusal = None
+        if reports:     # not in the database of a release from before these reports
+            running = ((agent_execution_details(conn, item["id"]).get("managed") or {}).get("generation")
+                       if item["ai_executor_platform"] == "windows" else (profile or {}).get("generation"))
+            refusal = execution_policy_refusal(conn, item["id"], running)
         exception = execution_exception(conn, item["id"], now) if ended and not item["ai_execution_version"] else None
-        if profile:
+        if refusal:
+            host.update(state="missing", detail=refusal[0].lower() + refusal[1:], remedy=APPROVE)
+        elif profile:
             host.update(state="approved", detail="accounts approved: " + ", ".join(sorted(profile.get("accounts") or {})))
         elif item["ai_execution_version"]:
             host.update(state="missing", detail="no accounts approved", remedy=APPROVE)

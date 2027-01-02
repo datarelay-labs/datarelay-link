@@ -508,6 +508,47 @@ class HostsFromBefore(Base):
         self.assertEqual(set(record), {"machine_id", "generation", "profile"}, "the record has the form that it knows")
 
 
+class GoingBackToAnEarlierRelease(Base):
+    def test_only_when_every_host_has_the_present_decision(self):
+        """An earlier Server knows no decisions: it would accept the approval that a host still holds after a withdrawal."""
+        import frp_server_config as config
+        earlier, this = Path(self.server, "earlier"), Path(self.server, "this")
+        for payload, text in ((earlier, "UEI_SECURITY_FLOOR = 2\n"), (this, (ROOT / "lib/drlink_control_db.py").read_text())):
+            lib = payload / "usr/local/lib/drlink"
+            lib.mkdir(parents=True)
+            (lib / "drlink_control_db.py").write_text(text)
+        self.one.heartbeat()
+
+        def allowed(payload):
+            self.plane.conn.commit()
+            with mock.patch("drlink_web_publication.assert_payload_serves_web"), \
+                    mock.patch.object(config, "server_execution_floor_required", return_value=False):
+                try:
+                    config.assert_server_execution_payload_compatible(self.server, payload)
+                except config.ConfigError as exc:
+                    return str(exc)
+            return None
+        self.assertIsNone(allowed(earlier))
+        for policy in (self.policy(self.one, "alice"), None):
+            self.decide(self.one, policy)
+            self.assertIn("has not reached one yet", allowed(earlier))
+            self.assertIsNone(allowed(this))
+            self.one.heartbeat()
+            self.assertIsNone(allowed(earlier))
+
+    def test_the_list_before_an_upgrade_knows_the_decisions(self):
+        import drlink_execution_exceptions as exceptions
+        self.one.heartbeat()
+        self.approve(self.one)
+        self.one.heartbeat()
+
+        def listed():
+            return {item["host"]: item for item in exceptions.review(self.plane.conn)}["one"]
+        self.assertEqual(listed()["state"], "missing" if self.refusal(self.one) else "approved")
+        self.decide(self.one, None)
+        self.assertEqual((listed()["state"], listed()["remedy"]), ("missing", "on this Server: sudo drlink set managed-host"))
+
+
 class WindowsHosts(Base):
     def report(self, state="none", **managed):
         self.plane.record_agent_platform(W, "windows")

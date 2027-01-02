@@ -1096,11 +1096,35 @@ def agent_execution_details(conn: sqlite3.Connection, client_id: str) -> dict:
 
 def execution_policy(conn: sqlite3.Connection, client_id: str) -> Optional[dict]:
     """The decision of this Server about one host, or None when it never made one."""
-    row=conn.execute("SELECT serial,policy_id,enrollment,policy_json,decided_by,decided_at FROM ai_execution_policies "
-                     "WHERE client_id=?",(client_id,)).fetchone()
+    try:
+        row=conn.execute("SELECT serial,policy_id,enrollment,policy_json,decided_by,decided_at FROM ai_execution_policies "
+                         "WHERE client_id=?",(client_id,)).fetchone()
+    except sqlite3.OperationalError:
+        # Read before the first start of this release: nothing was decided in a database without the table.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='ai_execution_policies'").fetchone():raise
+        return None
     if row is None:return None
     return {"serial":row[0],"id":row[1],"enrollment":row[2],"policy":json.loads(row[3]) if row[3] else None,
             "decided_by":row[4],"decided_at":row[5]}
+
+
+# A release that keeps to the decisions in ai_execution_policies says so here; its payload is read as data.
+EXECUTION_DECISIONS = 1
+
+
+def unsettled_execution_decisions(conn: sqlite3.Connection) -> list[str]:
+    """Hosts that have not carried out the present decision. An earlier release knows none of these decisions
+    and accepts what the host still has, so it may take over only when this is empty."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='ai_execution_policies'").fetchone():return []
+    found=[]
+    for client_id,label in conn.execute("SELECT p.client_id,COALESCE(NULLIF(c.label,''),c.id,p.client_id) FROM ai_execution_policies p "
+                                        "LEFT JOIN clients c ON c.id=p.client_id ORDER BY 2").fetchall():
+        decision,managed=execution_policy(conn,client_id),agent_execution_details(conn,client_id).get("managed") or {}
+        answer=managed.get("policy") or {}
+        done=("applied","refused","blocked") if decision["policy"] else ("withdrawn","blocked")
+        if (managed.get("enrollment"),answer.get("id"))!=(decision["enrollment"],decision["id"]) or answer.get("state") not in done:
+            found.append(str(label))
+    return found
 
 
 def execution_policy_message(conn: sqlite3.Connection, client_id: str) -> Optional[dict]:

@@ -607,8 +607,27 @@ def server_legacy_execution_disabled(root=None):
     except sqlite3.Error as exc:raise ConfigError("Unable to verify execution cutover") from exc
 
 
+def _assert_execution_decisions_settled(root):
+    """An earlier release accepts whatever approval a host still has, so each host must have the present decision."""
+    import sqlite3
+    from drlink_control_db import unsettled_execution_decisions
+    db=Path(root or "/")/"var/lib/drlink/drlink.db"
+    if db.is_symlink() or not db.is_file():return
+    try:
+        conn=sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+        try:hosts=unsettled_execution_decisions(conn)
+        finally:conn.close()
+    except sqlite3.Error as exc:raise ConfigError("Unable to verify the decisions about AI execution") from exc
+    if hosts:
+        raise ConfigError("The decision about AI execution has not reached %s yet, and the earlier release does not know it. "
+                          "Connect these hosts first, or retire them; no downgrade or rollback allowed" % ", ".join(hosts[:10]))
+
+
 def assert_server_execution_candidate_compatible(root,candidate,*,bundle=False):
-    from drlink_control_db import assert_execution_candidate_contract
+    from drlink_control_db import assert_execution_candidate_contract,execution_candidate_members,_floor_constant_from_bytes
+    name="lib/drlink_control_db.py"
+    if not _floor_constant_from_bytes(execution_candidate_members(candidate,(name,),bundle=bundle).get(name,b""),"EXECUTION_DECISIONS"):
+        _assert_execution_decisions_settled(root)
     from drlink_web_publication import assert_candidate_serves_web
     assert_candidate_serves_web(root,candidate,bundle=bundle)
     if server_execution_floor_required(root):
@@ -670,6 +689,8 @@ def assert_server_execution_payload_compatible(root,payload):
     from drlink_control_db import payload_floor_constant,UEI_SECURITY_FLOOR
     from drlink_web_publication import assert_payload_serves_web
     assert_payload_serves_web(root,payload)
+    if not payload_floor_constant(Path(payload)/"usr/local/lib/drlink/drlink_control_db.py","EXECUTION_DECISIONS"):
+        _assert_execution_decisions_settled(root)
     if not server_execution_floor_required(root) or server_execution_floor_unused(root):return
     payload=Path(payload)
     lib=payload/"usr/local/lib/drlink"
