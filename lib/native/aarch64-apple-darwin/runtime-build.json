@@ -13,6 +13,6 @@
   "linker_version": "Apple clang version 17.0.0 (clang-1700.0.13.5)",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "c62d965befc0e70b7b04628fa89116e7361fe019",
+  "source_head": "1315107fd57101c13c90167c7ecdc73f8338a1be",
   "target": "aarch64-apple-darwin"
 }
