@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import timedelta
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -303,6 +304,33 @@ class Flow(Setup):
         self.assertEqual(code, 0, text)
         self.assertIn("run commands", text)
         self.assertEqual(self.decide("codex", "test01", "exec", "/home/dev")["action"], "ALLOW", text)
+
+    def test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question(self):
+        import drlink_rule_expiry as rx
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "1", "1", "1"])
+        name = "codex-test01-read"
+        start, ticks = rx.utcnow(), itertools.count()       # a clock that moves a second with each look at it
+        soon, over = (rx._fmt(start + timedelta(hours=hours)) for hours in (1, -1))
+        for stored, (choice, days) in itertools.product((None, soon, over), (("1", None), ("2", 0), ("4", 1), ("5", 7))):
+            with self.subTest(stored=stored, choice=choice):
+                self.plane.conn.execute("UPDATE ai_policy_rules SET expires_at=?,expiry_lapsed_for=NULL", (stored,))
+                self.plane.conn.commit()
+                longer = days is not None and stored is not None
+                with mock.patch.object(rx, "utcnow", lambda: start + timedelta(seconds=next(ticks))):
+                    code, text = self.guided(["2", "6", choice, "1"] + ["y"] * longer, name=name)
+                self.assertEqual(code, 0, text)
+                self.assertEqual(text.count("Continue?"), int(longer), text)
+                saved = self.rule(name)["expires_at"]
+                if days is None:
+                    self.assertEqual(saved, stored)
+                elif days == 0:
+                    self.assertIsNone(saved)
+                else:
+                    self.assertGreaterEqual(saved, rx._fmt(start + timedelta(days=days)))
+                    self.assertRegex(text, r"\nAfter\n-----\nExpires : expires %s \(.*\)\n\n1\) Apply" % saved)
+                    if longer:
+                        self.assertIn("After:\n  Rule expires at %s" % saved, text)
 
 
 class Readiness(Setup):

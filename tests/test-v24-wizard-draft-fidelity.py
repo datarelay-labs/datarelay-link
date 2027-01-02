@@ -9,12 +9,14 @@ exists in the Edit path. Real ControlPlane fixtures and the real Wizard are used
 from __future__ import annotations
 
 import io
+import itertools
 import os
 import re
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -195,6 +197,33 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertRegex(text, r"Before\n------\n(?:.+\n)*Expires : permanent\n\nAfter\n-----\nExpires : expires 2\S+ \(.* remaining\)\n\n1\) Apply")
         rc, text = self._wizard("exp-after", ["ubuntu-prod", "lab", "ssh", "y", "", "cancel"])
         self.assertRegex(text, r"Expires : expires 2.*\n\nAfter\n-----\n\n1\) Apply")
+
+    def test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question(self):
+        import drlink_rule_expiry as rx
+        os.environ.pop("DRLINK_CONFIRM", None)              # the questions are really asked
+        self._rule("ends")
+        start, ticks = rx.utcnow(), itertools.count()       # a clock that moves a second with each look at it
+        soon, over = (rx._fmt(start + timedelta(hours=hours)) for hours in (1, -1))
+        for stored, (choice, days) in itertools.product(
+                (None, soon, over), (("", None), ("Permanent (no end)", 0), ("24 hours", 1), ("7 days", 7))):
+            with self.subTest(stored=stored, choice=choice):
+                self.plane.conn.execute("UPDATE policy_rules SET expires_at=?,expiry_lapsed_for=NULL WHERE name='ends'", (stored,))
+                self.plane.conn.commit()
+                longer = days is not None and stored is not None
+                with mock.patch.object(rx, "utcnow", lambda: start + timedelta(seconds=next(ticks))):
+                    rc, text = self._wizard("ends", ["ubuntu-prod", "lab", "ssh", "y", choice, "Apply"] + ["y"] * longer)
+                self.assertEqual(rc, 0, text[-1500:])
+                self.assertEqual(text.count("Continue?"), int(longer), text[-1500:])
+                saved = rx.row_expires_at(self._saved("ends"))
+                if days is None:
+                    self.assertEqual(saved, stored)
+                elif days == 0:
+                    self.assertIsNone(saved)
+                else:
+                    self.assertGreaterEqual(saved, rx._fmt(start + timedelta(days=days)))
+                    self.assertIn("Expires     : expires %s (" % saved, text)
+                    if longer:
+                        self.assertIn("After:\n  Rule expires at %s" % saved, text)
 
     def test_existing_expiry_is_kept_on_enter_and_cleared_by_never(self):
         import drlink_rule_expiry as rx

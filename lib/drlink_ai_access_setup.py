@@ -489,9 +489,10 @@ def _all_denied(entries) -> bool:
 def _obstacle(plane, values, existing) -> str:
     """``rule_obstacle`` of the Rule as the Review would store it."""
     owner = plane.conn.execute("SELECT id FROM ai_principals WHERE name=? COLLATE NOCASE", (values["identity"],)).fetchone()
-    expires = None if values["expires"] or existing is None else existing["expires_at"]     # a new expiry lies ahead
+    kept = {} if values["expires"] or existing is None else existing     # a new expiry lies ahead
     return rule_obstacle(plane, {"name": values["name"], "enabled": values["enabled"], "source_identity_id": owner["id"] if owner else "",
-                                 "expires_at": expires})
+                                 "expires_at": kept["expires_at"] if kept else None,
+                                 "expiry_lapsed_for": kept["expiry_lapsed_for"] if kept else None})
 
 
 def _review_lines(plane, values, existing) -> list:
@@ -500,7 +501,7 @@ def _review_lines(plane, values, existing) -> list:
     lines = ["Operation       : %s" % ("Change Rule" if existing is not None else "New Rule"), "Rule name       : %s" % values["name"]]
     lines += ["%-16s: %s" % item for item in _summary(values).items()]
     if values["expires"] and values["expires"] != "never":
-        lines.append("Expires         : %s" % expiry.format_expiry(expiry.parse_expires(values["expires"])))
+        lines.append("Expires         : %s" % expiry.format_expiry(values["ends"]))
     elif values["expires"] == "never":
         lines.append("Expires         : permanent")
     elif existing is not None and existing["expires_at"]:
@@ -640,7 +641,8 @@ def _apply(plane, io, values, existing, reviewed, reviewed_definitions=None) -> 
             plane, values["name"], mode=v24.get_access_policy(plane, "ai")["mode"] or "whitelist", source=values["identity"],
             destination=target["destination"], permission=permission["name"], paths=values["paths"],
             execution=values["execution"], clear_execution=values["execution"] is None and prior is not None,
-            job_timeout_seconds=values["job_timeout"], enabled=values["enabled"], oneshot=True, expires=values["expires"] or None)
+            job_timeout_seconds=values["job_timeout"], enabled=values["enabled"], oneshot=True,
+            expires=(values["ends"] or "never") if values["expires"] else None)
     try:
         wizard._wizard_mutate(plane, "set ai-access %s" % values["name"], "wizard ai access", session, write,
                               roots=(permission["name"],), io=io, reviewed=reviewed,
@@ -654,6 +656,7 @@ def _apply(plane, io, values, existing, reviewed, reviewed_definitions=None) -> 
 
 def run_ai_access_wizard(plane, name=None, *, source_identity=None, io=None) -> int:
     """AI Identity, Access Target, Permissions, Run As, Review, Apply."""
+    import drlink_rule_expiry as expiry
     io = io or wizard._io()
     if name is not None:
         v24.validate_public_name(name, "Rule name")
@@ -681,8 +684,14 @@ def run_ai_access_wizard(plane, name=None, *, source_identity=None, io=None) -> 
             reviewed, before = wizard._reviewed(plane, "ai_policy_rules", values["name"]), values
         while True:
             reviewed_definitions = v24.review_definitions(plane, [("permission", values["permission"]["name"])])
-            session = WizardSession("ai-access", values["name"], "edit" if existing is not None else "create",
-                                    before=_summary(before) if existing is not None else {}, draft=_summary(values))
+            # One moment for the Review, the question and the write, as in the other access Wizards.
+            stored_end = existing["expires_at"] if existing is not None else None
+            values["ends"] = expiry.parse_expires(values["expires"]) if values["expires"] else stored_end
+            present = expiry.format_expiry(stored_end)
+            session = WizardSession(
+                "ai-access", values["name"], "edit" if existing is not None else "create",
+                before={**_summary(before), "Expires": present} if existing is not None else {},
+                draft={**_summary(values), "Expires": present if values["ends"] == stored_end else expiry.format_expiry(values["ends"])})
             action = wizard._review_menu(io, session, _review_lines(plane, values, existing))
             if action == "cancel":
                 raise WizardCancelled()

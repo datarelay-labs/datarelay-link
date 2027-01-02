@@ -1688,6 +1688,8 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
                 "Enabled": "YES" if enabled else "NO",
                 "Mode": (mode or "").upper(),
             }
+            # One moment for the Review, the question and the write: a duration that is counted anew each time
+            # is never what was confirmed a second earlier.
             ends, stored_end = _expiry_after_choice(_row_expires(existing), expires_choice), _row_expires(existing)
             if _expiry_applies(mode):
                 # The remaining time of an unchanged end moves on; only another end is a change.
@@ -1744,7 +1746,7 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=No
                     service=service,
                     enabled=enabled,
                     oneshot=True,
-                    expires=expires_choice or None,
+                    expires=(ends or "never") if expires_choice else None,
                 )
 
             _wizard_mutate(plane, "set %s %s" % (family, name), "wizard access rule", session, apply_fn,
