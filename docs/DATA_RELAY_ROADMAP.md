@@ -562,6 +562,17 @@ Service/destination, and effective access.
 
 The graph is a policy/inventory visualization, not a general network topology mapper.
 
+**2027-01-03 owner refinement — Effective Access Analysis (V30-AEA01–06):**
+Start DRL3-4 with the [AI Access-first read-only increment](V30_EFFECTIVE_ACCESS_ANALYSIS.md)
+after 2.4 release closure and the 3.0 scoped Core foundation. Reuse existing CLI,
+Core evaluator, decision evidence and Change Plan; separate configured, effective,
+ready and observed access. Explain actual denials by request evidence and preview
+before/after effective decisions, including overlapping grants and active-session
+limits. CLI/JSON and exact-candidate tests precede the Web graph. No new database,
+parallel policy evaluator, automatic grants, ontology engine or custom command family.
+The linked contract defines the initial two-week plan and measurable acceptance
+criteria. Existing broader DRL3-4 requirements and 100-Host boundary remain intact.
+
 ### Draft Graph Overlay
 When a Draft Workspace is open, visually distinguish current effective access from the
 proposed state.
