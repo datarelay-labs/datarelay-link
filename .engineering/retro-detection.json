@@ -1272,6 +1272,21 @@
      "OAuthApprovalFailureGuidance.test_the_internal_owner_of_new_requests_is_no_identity_of_the_operator"
     ]
    }
+  },
+  {
+   "id": "UAT-13-used-identity-cannot-be-deleted",
+   "class": "C1",
+   "fix": "8479dd42",
+   "tests": [
+    "tests/test-ai-access-records.py"
+   ],
+   "expect": "FAIL: Records.test_an_identity_that_was_used_can_be_deleted_and_its_record_stays",
+   "note": "The AI Access Log referred to the identity and blocked its deletion for good",
+   "selectors": {
+    "tests/test-ai-access-records.py": [
+     "Records.test_an_identity_that_was_used_can_be_deleted_and_its_record_stays"
+    ]
+   }
   }
  ]
 }
