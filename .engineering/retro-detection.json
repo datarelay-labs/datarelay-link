@@ -1362,6 +1362,156 @@
      "Flow.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question"
     ]
    }
+  },
+  {
+   "id": "UAT-17-rule-review-speaks-of-all-access",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_the_review_speaks_of_this_rule_and_not_of_all_access",
+   "note": "The Review of a Rule told the effect of the whole policy as if it were the effect of this Rule",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_the_review_speaks_of_this_rule_and_not_of_all_access"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-internet-stop-called-remote",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_a_stopped_internet_access_is_not_called_remote",
+   "note": "The Review of an Internet Access Rule spoke of remote connections while Internet Access was stopped",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_a_stopped_internet_access_is_not_called_remote"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-service-with-a-rule-gets-another",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_a_service_with_a_rule_offers_that_rule_before_a_new_one",
+   "note": "Who may connect offered only a new Rule for a service that has one, and its name was then refused",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_a_service_with_a_rule_offers_that_rule_before_a_new_one"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-guided-test-names-the-server-wrong",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-frpctl-guided-test-explain.py"
+   ],
+   "expect": "FAIL: GuidedTestExplain.test_the_server_is_tested_by_the_name_that_rules_know",
+   "note": "Test / Explain of the menu tested the Server under a name that no AI Access Rule knows",
+   "selectors": {
+    "tests/test-frpctl-guided-test-explain.py": [
+     "GuidedTestExplain.test_the_server_is_tested_by_the_name_that_rules_know"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-guided-test-without-a-path",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-frpctl-guided-test-explain.py"
+   ],
+   "expect": "FAIL: GuidedTestExplain.test_a_file_permission_is_tested_with_a_path",
+   "note": "Test / Explain of the menu never asked for the path of a file permission",
+   "selectors": {
+    "tests/test-frpctl-guided-test-explain.py": [
+     "GuidedTestExplain.test_a_file_permission_is_tested_with_a_path"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-agent-configure-starts-a-form",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-central-execution-accounts.py"
+   ],
+   "expect": "FAIL: Screens.test_configure_on_the_host_only_ever_lifts_its_own_stop",
+   "note": "system execution configure on an Agent asked for accounts that only the Server approves",
+   "selectors": {
+    "tests/test-central-execution-accounts.py": [
+     "Screens.test_configure_on_the_host_only_ever_lifts_its_own_stop"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-help-example-is-refused",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-central-execution-accounts.py"
+   ],
+   "expect": "FAIL: Screens.test_the_example_of_the_help_is_carried_out",
+   "note": "The AI Access example of the Help made a Rule without account and path, which then refuses every call",
+   "selectors": {
+    "tests/test-central-execution-accounts.py": [
+     "Screens.test_the_example_of_the_help_is_carried_out"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-rule-names-have-no-tab",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-frpctl-completion-inventory.py"
+   ],
+   "expect": "FAIL: CompletionInventoryTests.test_a_rule_is_found_by_its_name_on_every_policy",
+   "note": "Tab offered no Rule after show remote-access and show internet-access",
+   "selectors": {
+    "tests/test-frpctl-completion-inventory.py": [
+     "CompletionInventoryTests.test_a_rule_is_found_by_its_name_on_every_policy"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-enrollment-menus-offer-everything",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: SourcedMenu.test_an_enrollment_action_offers_only_what_it_is_about",
+   "note": "Revoke and Delete of an enrollment offered entries that they refuse",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "SourcedMenu.test_an_enrollment_action_offers_only_what_it_is_about"
+    ]
+   }
+  },
+  {
+   "id": "UAT-17-enrollment-changed-meanwhile",
+   "class": "C1",
+   "fix": "8e4c07d3",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: SourcedMenu.test_an_enrollment_that_changed_meanwhile_is_left_alone",
+   "note": "An enrollment whose state had changed since it was chosen was revoked or deleted after the old question",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "SourcedMenu.test_an_enrollment_that_changed_meanwhile_is_left_alone"
+    ]
+   }
   }
  ]
 }
