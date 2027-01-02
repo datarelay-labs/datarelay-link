@@ -1332,6 +1332,36 @@
      "WizardDraftFidelity.test_the_review_of_an_edit_shows_a_change_of_the_end_only"
     ]
    }
+  },
+  {
+   "id": "UAT-16-prolonging-asks-for-ever",
+   "class": "C1",
+   "fix": "5a2fd6e0",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question",
+   "note": "The question after the Review of a longer Rule came back for ever, because the end was counted anew each time",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-ai-rule-with-an-end-cannot-be-edited",
+   "class": "C1",
+   "fix": "5a2fd6e0",
+   "tests": [
+    "tests/test-guided-ai-access.py"
+   ],
+   "expect": "FAIL: Flow.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question",
+   "note": "The AI Access Wizard failed at the Review of every Rule that has an end",
+   "selectors": {
+    "tests/test-guided-ai-access.py": [
+     "Flow.test_every_change_of_the_end_of_a_rule_takes_one_review_and_at_most_one_question"
+    ]
+   }
   }
  ]
 }
