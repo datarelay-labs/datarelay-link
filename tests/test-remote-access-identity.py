@@ -185,6 +185,8 @@ class IdentityTests(unittest.TestCase):
         with self.assertRaises(ControlPlaneError) as caught:
             self.from_host("agent-a")
         self.assertIn("cannot be the source", str(caught.exception))
+        # The Wizard of an Internet Access Rule says the same words.
+        self.assertNotIn("Remote Access", str(caught.exception))
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM rule_sources").fetchone()[0], 0)
 
     def test_a_blacklist_closes_the_shared_address(self):

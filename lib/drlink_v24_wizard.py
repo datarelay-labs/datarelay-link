@@ -1585,7 +1585,7 @@ def _ask_expires(io: WizardIO, *, previous: str = "", stored: Optional[str] = No
     other = "Another time"
     default = None
     if existing:
-        keep = "Keep the present setting: %s" % ("expires " + rx.format_expiry(stored) if stored else "permanent")
+        keep = "Keep the present setting: %s" % (rx.format_expiry(stored) if stored else "permanent")
         options = {keep: "", **options}
         default = keep
     if previous:

@@ -186,7 +186,7 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertIsNotNone(rx.row_expires_at(self._saved("exp-edit")), text)
         rc, text = self._wizard("exp-edit", ["cancel"])
         rc, text = self._wizard("exp-edit", ["ubuntu-prod", "lab", "ssh", "y", "", "cancel"])
-        self.assertIn("Keep the present setting: expires ", text)
+        self.assertIn("Keep the present setting: expires 2", text)
 
     def test_existing_expiry_is_kept_on_enter_and_cleared_by_never(self):
         import drlink_rule_expiry as rx

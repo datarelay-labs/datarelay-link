@@ -164,14 +164,14 @@ function Get-FrpAiExecutorProfile {
 }
 
 function Get-FrpAiExecutorStatusText {
-    if (Get-FrpAiExecutorProfile -ForStatus) { return 'Locally opted in; verify live readiness on Server' }
+    if (Get-FrpAiExecutorProfile -ForStatus) { return 'Approved; verify live readiness on the Server' }
     if ((Test-FrpIsWindowsHost) -and -not (Test-FrpExecutionTreeAcl)) {
         return 'Disabled (unsafe installed execution ACL; verified product repair required)'
     }
     if (Test-Path -LiteralPath (Get-FrpAiExecutorProfilePath)) {
         return 'Disabled (local profile or ancestor ACL validation failed)'
     }
-    return 'Disabled (explicit protected local opt-in required)'
+    return 'Not approved on the DRLink Server'
 }
 
 function Resolve-FrpAiFolder {

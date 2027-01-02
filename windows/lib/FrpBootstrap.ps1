@@ -773,16 +773,64 @@ function Invoke-FrpEnroll {
     }
 }
 
-function Show-FrpEnrolledWebServices {
+function Show-FrpSetupComplete {
+    <#
+    .SYNOPSIS
+      The end of an enrollment, as on Linux: state, addresses, where the host is managed, how to stop or remove the Agent.
+    #>
+    param([switch]$SkipStart)
+    $contact = 'Registered'
+    if (-not $SkipStart) {
+        # The worker has just been started; its first contact takes a few seconds.
+        $until = [DateTime]::UtcNow.AddSeconds(45)
+        do {
+            $receipt = Get-FrpWorkerReceipt
+            if ($receipt.Valid -and $receipt.Lifecycle -eq 'SYNC_OK') { $contact = 'Connected'; break }
+            $contact = 'Registered, not connected yet. Check it: drlink show status'
+            Start-Sleep -Seconds 2
+        } while ([DateTime]::UtcNow -lt $until)
+    }
+    $state = Read-FrpClientState
+    $server = [string]$state.frp_server
+    $address = $server
+    if ((Test-FrpObjectHasProperty -Object $state -Name 'public_hostname') -and [string]$state.public_hostname) {
+        $address = ([string]$state.public_hostname).Trim()
+    }
+    $rows = @()
+    $services = $state.services
+    $items = @(if ($services -is [System.Collections.IDictionary]) { $services.Values } elseif ($services) { $services.PSObject.Properties | ForEach-Object { $_.Value } })
+    foreach ($item in $items) {
+        if ((Test-FrpObjectHasProperty -Object $item -Name 'enabled') -and $item.enabled -eq $false) { continue }
+        $name = [string]$item.name
+        if (-not $name) { $name = [string]$item.id }
+        $rows += , @($name, (Format-FrpV24ConnectionEndpoint -Item ([pscustomobject]@{
+            pending_allocation = $false; remote_port = $item.remote_port; endpoint_host = $address; service_object = ''
+            preset = [string]$item.preset; local_port = $item.local_port }) -Catalog ([pscustomobject]@{ serviceObjects = @() })))
+    }
     foreach ($item in @($script:FrpEnrolledWebServices)) {
+        if (-not $item) { continue }
         if ((Test-FrpObjectHasProperty -Object $item -Name 'error') -and $item.error) {
-            Write-Host ('{0} is not published: {1}' -f $item.name, $item.error)
-            Write-Host 'Continue on the Server: sudo drlink set managed-host'
+            $rows += , @([string]$item.name, ('not published: {0}. Continue on the Server: sudo drlink set managed-host' -f ([string]$item.error).TrimEnd('.')))
         } else {
-            Write-Host ('{0} by hostname: {1}://{2}' -f $item.name, $item.scheme, $item.hostname)
-            Write-Host '  It answers as soon as DNS, the certificate and the application are ready.'
+            $rows += , @([string]$item.name, ('{0}://{1}' -f $item.scheme, $item.hostname))
         }
     }
+    $width = 0
+    foreach ($row in $rows) { $width = [Math]::Max($width, $row[0].Length) }
+    Write-Host ''
+    Write-Host 'Data Relay Link Agent setup complete.'
+    Write-Host ''
+    Write-Host 'Agent  : Installed'
+    Write-Host ('Server : {0}' -f $contact)
+    Write-Host ''
+    Write-Host 'Remote Services'
+    foreach ($row in $rows) { Write-Host ('  {0}  {1}' -f $row[0].PadRight($width), $row[1]) }
+    if ($rows.Count -eq 0) { Write-Host '  none' } elseif ($address -ne $server) { Write-Host ('  The Server is also reached as {0}.' -f $server) }
+    Write-Host ''
+    Write-Host 'Remote access and AI execution of this host are managed on the Server.'
+    Write-Host ''
+    Write-Host 'Stop the Agent   : drlink system pause     (start it again: drlink system resume)'
+    Write-Host 'Remove the Agent : drlink system uninstall'
 }
 
 function Get-FrpDefaultServices {
@@ -921,10 +969,7 @@ function Complete-FrpZeroTouchPostEnroll {
         }
         Write-Host 'Management-only enrollment: no public services; skipping frpc start.'
         Set-FrpInstallStatus -Status 'management_only'
-        Write-Host ''
-        Show-FrpEnrolledWebServices
-        Write-Host 'Enrollment complete (management-only). Use drlink system info for details.'
-        Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'
+        Show-FrpSetupComplete -SkipStart:$SkipStart
         return 0
     }
 
@@ -967,10 +1012,7 @@ function Complete-FrpZeroTouchPostEnroll {
     }
 
     Set-FrpInstallStatus -Status 'installed'
-    Write-Host ''
-    Show-FrpEnrolledWebServices
-    Write-Host 'Enrollment complete. Use drlink system info for connection details.'
-    Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'
+    Show-FrpSetupComplete -SkipStart:$SkipStart
     return 0
 }
 

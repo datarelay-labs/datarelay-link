@@ -114,6 +114,12 @@ try {
         Assert-FrpEqual 1 $script:EnrollCalls "$case enrolls again"
         Assert-FrpEqual 'new.example.test' ([string](Read-FrpClientState).frp_server) "$case has the new enrollment"
         Assert-FrpEqual $machineId (Get-FrpOrCreateClientId) "$case keeps the machine id"
+        # The end of an installation is the same as on Linux: state, addresses, where it is managed, stop and remove.
+        foreach ($part in @('Data Relay Link Agent setup complete.', "`nAgent  : Installed`nServer : Registered`n", "`nRemote Services`n  ",
+                'Remote access and AI execution of this host are managed on the Server.', "`nStop the Agent   : drlink system pause",
+                "`nRemove the Agent : drlink system uninstall")) { Assert-FrpHas $run.Text $part "$case ends with the setup screen" }
+        Assert-FrpHas $run.Text "Remote Services`n  RDP  mstsc /v:new.example.test:" "$case shows its addresses"
+        Assert-FrpTrue (-not $run.Text.Contains('ENROLL ONCE')) "$case says nothing else"
         $kept = @(Get-ChildItem -LiteralPath (Get-FrpBackupDir) -Directory -Filter 'enrollment-*')
         Assert-FrpEqual 1 $kept.Count "$case keeps the earlier files"
         Assert-FrpTrue ([System.IO.File]::ReadAllText((Join-Path $kept[0].FullName (Split-Path -Leaf (Get-FrpStatePath)))).Contains('old.example.test')) "$case keeps the earlier state"
@@ -127,7 +133,7 @@ try {
     $run = Invoke-FrpTestZeroTouch -NoCommand
     Assert-FrpEqual 1 $run.Code 'a removed Host is an error'
     Assert-FrpHas $run.Text 'no longer has this Host' 'the reason is named'
-    Assert-FrpTrue (-not $run.Text.Contains('Enrollment complete')) 'not shown as complete'
+    Assert-FrpTrue (-not $run.Text.Contains('setup complete')) 'not shown as complete'
     Assert-FrpEqual 'enrolled_incomplete' (Get-FrpInstallStatus) 'still unfinished'
     Write-FrpTestPass 'REMOVED_HOST_IS_NOT_COMPLETE'
 

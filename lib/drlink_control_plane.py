@@ -3949,14 +3949,14 @@ class ControlPlane:
         return found
 
     def unprovable_source(self, object_ids) -> str:
-        """Why these Network Objects or Groups cannot be the source of a Remote Access Rule; empty when they can."""
+        """Why these Network Objects or Groups cannot be the source of a Remote or Internet Access Rule; empty when they can."""
         members = [obj for object_id in ([object_ids] if isinstance(object_ids, str) else object_ids)
                    for kind in ("object", "group") for obj in self._ref_members(kind, object_id)]
         for name, address, there in self._unprovable_hosts(members):
             if address is None:
-                return ("Managed Host '%s' cannot be the source of a Remote Access Rule yet: the Server has not seen "
+                return ("Managed Host '%s' cannot be the source of this Rule yet: the Server has not seen "
                         "its address.\n\nLet the host connect once, or use a Network Object with its public address." % name)
-            return ("Managed Host '%s' cannot be the source of a Remote Access Rule by itself. %s, and a Remote Access "
+            return ("Managed Host '%s' cannot be the source of this Rule by itself. %s, and a "
                     "connection shows the Server nothing but its address.\n\n%s. A Network Object with an address "
                     "allows everything behind that address." % (
                         name, shared_address_text(address, there), SHARED_ADDRESS_NEXT))
@@ -8724,7 +8724,7 @@ class ControlPlane:
             lines.append("Read-only reader    : " + ("Configured" if self.native_mcp_reader_ready() else "Unavailable (nonprivileged reader required)"))
         lines.append("Live AI operation   : NOT TESTED by this diagnostic")
         lines.append("AI Access           : independently evaluated for every call")
-        lines.append("Operator settings   : see docs/SERVER_NATIVE_MCP.md; explicit local opt-in required")
+        lines.append("Operator settings   : see docs/SERVER_NATIVE_MCP.md; accounts of this Server are approved with sudo drlink system execution")
         return lines
 
     def _mcp_service_problem(self, mcp: dict) -> str:
