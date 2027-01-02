@@ -1287,6 +1287,36 @@
      "Records.test_an_identity_that_was_used_can_be_deleted_and_its_record_stays"
     ]
    }
+  },
+  {
+   "id": "UAT-16-internet-rule-says-remote-access",
+   "class": "C1",
+   "fix": "8919312d",
+   "tests": [
+    "tests/test-remote-access-identity.py"
+   ],
+   "expect": "FAIL: IdentityTests.test_saving_one_host_from_a_shared_address_is_refused",
+   "note": "The Wizard of an Internet Access Rule explained its refusal with the words of Remote Access",
+   "selectors": {
+    "tests/test-remote-access-identity.py": [
+     "IdentityTests.test_saving_one_host_from_a_shared_address_is_refused"
+    ]
+   }
+  },
+  {
+   "id": "UAT-16-expires-twice",
+   "class": "C1",
+   "fix": "8919312d",
+   "tests": [
+    "tests/test-v24-wizard-draft-fidelity.py"
+   ],
+   "expect": "FAIL: WizardDraftFidelity.test_an_edit_shows_the_present_end_and_keeps_the_choice_through_the_review",
+   "note": "The present end of a Rule was shown as: expires expires",
+   "selectors": {
+    "tests/test-v24-wizard-draft-fidelity.py": [
+     "WizardDraftFidelity.test_an_edit_shows_the_present_end_and_keeps_the_choice_through_the_review"
+    ]
+   }
   }
  ]
 }
