@@ -10,6 +10,11 @@ try {
     function Test-FrpExecutionTreeAcl { return $true }
     function Restrict-FrpFileAcl { param([string]$Path) }
     function Test-FrpIsEnrolled { return $true }
+    if (-not (Test-FrpIsWindowsHost)) {
+        # No drive letters here; the decisions are the same. The real paths are checked on Windows.
+        function ConvertTo-FrpAiWindowsPath { param([string]$Path) return $Path.TrimEnd('/') }
+        function Resolve-FrpAiFolder { param([string]$Path) if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw 'This folder does not exist.' }; return $Path }
+    }
     $script:Key = (New-FrpEcdsaIdentity).PrivatePem
     function Read-FrpIdentityKey { return $script:Key }
     function Read-FrpClientState { return [pscustomobject]@{ machine_id = ('a' * 32) } }

@@ -1090,7 +1090,7 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             parsed=match(["system","execution","status"],role)
             self.assertEqual(parsed["status"],"ok",parsed)
             self.assertEqual(parsed["action"],"control_plane",parsed)
-        # Agent uses the identical reviewed workflow and protected writer.
+        # On an Agent nothing is approved at its terminal: it only stops AI commands and ends the stop.
         import drlink_v24_runtime as runtime
         from drlink_control_plane import ControlPlane
         with tempfile.TemporaryDirectory(prefix="uei-agent-operator-") as agent:
@@ -1099,15 +1099,23 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             path.with_name("client-identity.pub").write_text("fixture enrollment")
             plane=ControlPlane(agent)
             try:
-                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"1"]),"configure"),0)
-                first=runtime.load_agent_execution_record(agent)
-                self.assertEqual(first["profile"]["default"],user.pw_name)
+                import drlink_mcp_full_control as full
+                show=ScriptedIO([])
+                self.assertEqual(_local_execution_review(plane,show,"configure"),0)
+                self.assertIn("Approve an account on the Server","".join(show.out))
+                self.assertIsNone(runtime.load_agent_execution_record(agent))
+                profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+                    "administrative":False,"roots":[str(workspace)],"cwd":str(workspace)}})
+                runtime.persist_approved_agent_execution(agent,profile,expected_generation=None)
+                self.assertEqual(runtime.load_approved_agent_execution(agent),profile)
                 self.assertEqual(_local_execution_review(plane,ScriptedIO(["y"]),"withdraw"),0)
                 withdrawn=runtime.load_agent_execution_record(agent)
                 self.assertIsNone(withdrawn["profile"])
-                self.assertNotEqual(first["generation"],withdrawn["generation"])
-                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"1"]),"configure"),0)
-                self.assertNotEqual(runtime.load_agent_execution_record(agent)["generation"],first["generation"])
+                self.assertNotEqual(profile["generation"],withdrawn["generation"])
+                self.assertTrue(runtime.execution_blocked(agent))
+                self.assertEqual(_local_execution_review(plane,ScriptedIO(["y"]),"configure"),0)
+                self.assertFalse(runtime.execution_blocked(agent))
+                self.assertIsNone(runtime.load_agent_execution_record(agent)["profile"])
             finally:plane.close()
 
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,

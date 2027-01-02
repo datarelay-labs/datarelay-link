@@ -182,6 +182,12 @@ class OAuthApprovalFailureGuidance(unittest.TestCase):
         self.assertNotEqual(rc, 0, err)
         self.assertEqual(note.stat().st_size, 0)
 
+    def test_the_internal_owner_of_new_requests_is_no_identity_of_the_operator(self):
+        self.plane._ensure_oauth_unbound_principal()
+        rc, out, err = self._run("show", "ai-identities")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("oauth_unbound", out)
+
     def test_successful_commands_do_not_leave_a_marker(self):
         note = Path(self.tmp, "failure-note")
         os.environ[NOTE_ENV] = str(note)
