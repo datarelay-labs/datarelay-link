@@ -1257,6 +1257,21 @@
      "RustNativeMcpE2E.test_a_changed_public_address_reaches_every_oauth_answer"
     ]
    }
+  },
+  {
+   "id": "UAT-13-internal-identity-in-the-list",
+   "class": "C1",
+   "fix": "c519f392",
+   "tests": [
+    "tests/test-oauth-approval-failure-guidance.py"
+   ],
+   "expect": "FAIL: OAuthApprovalFailureGuidance.test_the_internal_owner_of_new_requests_is_no_identity_of_the_operator",
+   "note": "show ai-identities listed the internal owner of unapproved OAuth requests",
+   "selectors": {
+    "tests/test-oauth-approval-failure-guidance.py": [
+     "OAuthApprovalFailureGuidance.test_the_internal_owner_of_new_requests_is_no_identity_of_the_operator"
+    ]
+   }
   }
  ]
 }
